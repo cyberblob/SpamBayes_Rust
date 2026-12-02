@@ -1,4 +1,4 @@
-//! SyncObject event sink for detecting Outlook sync completion.
+﻿//! SyncObject event sink for detecting Outlook sync completion.
 //!
 //! Implements a COM `IDispatch` sink that connects to Outlook's
 //! `SyncObject.SyncEnd` event. When enabled, the add-in suppresses
@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use windows::core::{GUID, HRESULT, PCWSTR};
 
-use crate::com_invoke::{dispatch_get, dispatch_invoke_method, VariantArg};
+use crate::com_invoke::{dispatch_get, dispatch_get_string, dispatch_invoke_method, VariantArg};
 
 // ─── Constants ───────────────────────────────────────────────────────────────
 
@@ -282,7 +282,14 @@ unsafe extern "system" fn sync_sink_invoke(
             // Progress(State, Description, Value, Max): args arrive in
             // reverse order, so Description is rgvarg[2].
             let desc = param_string(params, 2).unwrap_or_default();
-            log_sync(&log_path, &format!("Progress event received: \"{desc}\""));
+            // Outlook reports progress for every account in the Send/Receive
+            // group, not just the watched one. Empty descriptions carry no
+            // information, so don't log them.
+            if !desc.is_empty() {
+                log_sync(&log_path, &format!(
+                    "Progress event received (all accounts in group, not only the watched one): \"{desc}\""
+                ));
+            }
             crate::addin_core::note_sync_activity();
         }
         DISPID_ON_ERROR => {
@@ -487,6 +494,13 @@ unsafe fn setup_sync_hook_with_app(app_ptr: *mut c_void, release_app: bool) -> O
     };
     release_dispatch(sync_objects);
     if release_app { release_dispatch(app_ptr); }
+
+    let group_name = dispatch_get_string(sync_obj, "Name")
+        .unwrap_or_else(|| "<unknown>".to_string());
+    log_sync(&log_path, &format!(
+        "setup_sync_hook: Send/Receive group '{group_name}' syncs every account it contains; \
+         filtering only applies to the configured watch folder"
+    ));
 
     // Now advise our SyncSink on this SyncObject's SyncObjectEvents
     let result = advise_sync_event(sync_obj);

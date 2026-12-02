@@ -2410,8 +2410,20 @@ unsafe fn hook_single_folder(
     let folder_name = dispatch_get_string(folder, "Name")
         .unwrap_or_else(|| "Unknown".to_string());
 
+    // FolderPath is "\\<store display name>\<folder>", which identifies the
+    // account the folder lives in.
+    let folder_path = dispatch_get_string(folder, "FolderPath")
+        .unwrap_or_else(|| "<unknown path>".to_string());
+
     log_debug(&debug_path, &format!(
-        "hook_single_folder: resolved folder '{}'", folder_name
+        "hook_single_folder: resolved folder '{}' path='{}' (entry_id={}.. store_id={}..)",
+        folder_name,
+        folder_path,
+        folder_id.entry_id.0.chars().take(16).collect::<String>(),
+        folder_id.store_id.0.chars().take(16).collect::<String>(),
+    ));
+    log_pipe(&debug_path, &format!(
+        "HOOK TARGET '{}' path='{}'", folder_name, folder_path
     ));
 
     // Get folder.Items collection
