@@ -83,6 +83,12 @@ pub fn reset_sync_state() {
 
 // ─── VARIANT / DISPPARAMS (local definitions) ────────────────────────────────
 
+/// Size of the VARIANT value union: 16 bytes on x64, 8 bytes on x86.
+const VARIANT_DATA_SIZE: usize = if cfg!(target_pointer_width = "64") { 16 } else { 8 };
+const _: () = assert!(
+    std::mem::size_of::<Variant>() == if cfg!(target_pointer_width = "64") { 24 } else { 16 }
+);
+
 #[repr(C)]
 #[derive(Clone)]
 struct Variant {
@@ -90,7 +96,7 @@ struct Variant {
     _reserved1: u16,
     _reserved2: u16,
     _reserved3: u16,
-    data: [u8; 16],
+    data: [u8; VARIANT_DATA_SIZE],
 }
 
 impl Default for Variant {
@@ -100,7 +106,7 @@ impl Default for Variant {
             _reserved1: 0,
             _reserved2: 0,
             _reserved3: 0,
-            data: [0u8; 16],
+            data: [0u8; VARIANT_DATA_SIZE],
         }
     }
 }

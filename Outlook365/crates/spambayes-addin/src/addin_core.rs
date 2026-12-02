@@ -4385,11 +4385,13 @@ impl AddinCore {
 
         if !config.filter.enabled {
             self.log_info("setup_folder_hooks: filter disabled, skipping");
+            crate::folder_sink::pipeline_log("STARTUP NOT WATCHING: filtering is disabled in config ([Filter] enabled=false)");
             return;
         }
 
         if config.filter.watch_folder_ids.is_empty() {
             self.log_info("setup_folder_hooks: no watch folders configured");
+            crate::folder_sink::pipeline_log("STARTUP NOT WATCHING: no watch folders are configured; pick one in the Manager");
             return;
         }
 
@@ -4397,6 +4399,7 @@ impl AddinCore {
             Some(ptr) if !ptr.is_null() => ptr,
             _ => {
                 self.log_error("setup_folder_hooks: no Application pointer");
+                crate::folder_sink::pipeline_log("STARTUP NOT WATCHING: no Outlook Application pointer");
                 return;
             }
         };

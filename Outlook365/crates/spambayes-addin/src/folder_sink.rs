@@ -231,6 +231,15 @@ const IID_IDISPATCH: GUID = GUID::from_u128(
 
 // ─── VARIANT / DISPPARAMS (duplicated from com_invoke for self-containment) ──
 
+/// Size of the VARIANT value union: 16 bytes on x64, 8 bytes on x86.
+/// The total VARIANT must be 24 bytes on x64 and 16 on x86; an oversized
+/// struct breaks `rgvarg` array indexing (arg 2+ is read at the wrong offset),
+/// which made two-argument calls such as GetFolderFromID fail on 32-bit Outlook.
+const VARIANT_DATA_SIZE: usize = if cfg!(target_pointer_width = "64") { 16 } else { 8 };
+const _: () = assert!(
+    std::mem::size_of::<Variant>() == if cfg!(target_pointer_width = "64") { 24 } else { 16 }
+);
+
 #[repr(C)]
 #[derive(Clone)]
 struct Variant {
@@ -238,7 +247,7 @@ struct Variant {
     _reserved1: u16,
     _reserved2: u16,
     _reserved3: u16,
-    data: [u8; 16],
+    data: [u8; VARIANT_DATA_SIZE],
 }
 
 impl Default for Variant {
@@ -248,7 +257,7 @@ impl Default for Variant {
             _reserved1: 0,
             _reserved2: 0,
             _reserved3: 0,
-            data: [0u8; 16],
+            data: [0u8; VARIANT_DATA_SIZE],
         }
     }
 }
@@ -613,6 +622,10 @@ unsafe fn handle_item_add(sink: &FolderItemsSink, mail_item: *mut c_void) {
                     "Sync not complete, queueing message (queue size: {})",
                     queue.len()
                 ));
+                log_pipe(&debug_path, &format!(
+                    "DEFER message in '{}' held until send/receive sync completes (queue size: {})",
+                    sink.folder_name, queue.len()
+                ));
             }
             // New mail is still arriving: restart the quiet-period timer.
             crate::addin_core::note_sync_activity();
@@ -652,6 +665,10 @@ unsafe fn handle_item_add(sink: &FolderItemsSink, mail_item: *mut c_void) {
         ));
     }
 
+    log_pipe(&debug_path, &format!(
+        "PICKUP folder='{}' class={} sender='{}' subject='{}'",
+        sink.folder_name, msg_class, sender, subject
+    ));
     log_debug_important(&debug_path, &format!(
         "========== ItemAdd FIRED in '{}' ==========", sink.folder_name
     ));
@@ -772,6 +789,9 @@ unsafe fn handle_item_add(sink: &FolderItemsSink, mail_item: *mut c_void) {
         log_debug(&debug_path, &format!(
             "  >> NON-MAIL PATH: message class '{}' not recognized, skipping", msg_class
         ));
+        log_pipe(&debug_path, &format!(
+            "SKIP message class '{}' is not IPM.Note/IPM.Anti-Virus (not filtered)", msg_class
+        ));
         return;
     } else {
         log_debug(&debug_path, "  >> MAIL PATH: proceeding with normal mail filtering");
@@ -797,6 +817,7 @@ unsafe fn handle_item_add(sink: &FolderItemsSink, mail_item: *mut c_void) {
     // Check if filtering is enabled
     if !filter_enabled {
         log_debug_important(&debug_path, "Filter disabled, ignoring message");
+        log_pipe(&debug_path, "SKIP filtering is disabled in config");
         return;
     }
 
@@ -814,6 +835,7 @@ unsafe fn handle_item_add(sink: &FolderItemsSink, mail_item: *mut c_void) {
         // Check if this was a user-initiated ham move (Not Spam button)
         if was_user_moved_as_ham(mail_item) {
             log_debug(&debug_path, "  Message already scored AND was user-moved as ham, skipping");
+            log_pipe(&debug_path, "SKIP already scored and user-moved as ham (Not Spam)");
             clear_user_moved(mail_item);
             return;
         }
@@ -824,6 +846,10 @@ unsafe fn handle_item_add(sink: &FolderItemsSink, mail_item: *mut c_void) {
                 // Was spam — re-move to spam folder
                 log_debug(&debug_path, &format!(
                     "  Bounce-back detected: score {:.1}% (spam), re-moving to spam folder",
+                    score
+                ));
+                log_pipe(&debug_path, &format!(
+                    "CACHED message already has stored score {:.1}% (spam); re-moving to spam folder WITHOUT re-scoring (use_cached_scores=true)",
                     score
                 ));
                 if let Some(dest) = &filter_config.spam_folder_id {
@@ -844,6 +870,10 @@ unsafe fn handle_item_add(sink: &FolderItemsSink, mail_item: *mut c_void) {
                     "  Bounce-back detected: score {:.1}% (unsure), re-moving to unsure folder",
                     score
                 ));
+                log_pipe(&debug_path, &format!(
+                    "CACHED message already has stored score {:.1}% (unsure); re-moving to unsure folder WITHOUT re-scoring (use_cached_scores=true)",
+                    score
+                ));
                 if let Some(dest) = &filter_config.unsure_folder_id {
                     if filter_config.clear_exchange_scl {
                         clear_scl_on_item(mail_item, &debug_path);
@@ -859,12 +889,17 @@ unsafe fn handle_item_add(sink: &FolderItemsSink, mail_item: *mut c_void) {
             "  Message already has score field '{}', classified as ham — skipping",
             general_config.field_score_name
         ));
+        log_pipe(&debug_path, &format!(
+            "SKIP message already has score field '{}' below the unsure threshold (or unreadable); NOT re-scored because use_cached_scores=true",
+            general_config.field_score_name
+        ));
         return;
     }
 
     // Skip messages that were just moved by user as ham (Not Spam button).
     if was_user_moved_as_ham(mail_item) {
         log_debug(&debug_path, "  Message was recently moved by user as ham, skipping");
+        log_pipe(&debug_path, "SKIP message was recently moved by the user as ham (Not Spam)");
         clear_user_moved(mail_item);
         return;
     }
@@ -875,6 +910,7 @@ unsafe fn handle_item_add(sink: &FolderItemsSink, mail_item: *mut c_void) {
     // Exchange bounced back to the watch folder and re-moves them to spam.
     if was_user_moved_as_spam(mail_item) {
         log_debug(&debug_path, "  User-moved spam bounced back from Exchange, re-moving to spam folder");
+        log_pipe(&debug_path, "BOUNCE user-moved spam came back from Exchange; re-moving to spam folder");
         let spam_dest = filter_config.spam_folder_id.clone();
         if let Some(dest) = &spam_dest {
             if filter_config.clear_exchange_scl {
@@ -902,6 +938,10 @@ unsafe fn handle_item_add(sink: &FolderItemsSink, mail_item: *mut c_void) {
                 "  Bounce-back detected (in-memory): score {:.1}% (spam), re-moving to spam folder",
                 score
             ));
+            log_pipe(&debug_path, &format!(
+                "BOUNCE message we moved earlier (score {:.1}%, spam) returned to the watched folder; re-moving to spam folder",
+                score
+            ));
             if let Some(dest) = &filter_config.spam_folder_id {
                 if filter_config.clear_exchange_scl {
                     clear_scl_on_item(mail_item, &debug_path);
@@ -919,6 +959,10 @@ unsafe fn handle_item_add(sink: &FolderItemsSink, mail_item: *mut c_void) {
                 "  Bounce-back detected (in-memory): score {:.1}% (unsure), re-moving to unsure folder",
                 score
             ));
+            log_pipe(&debug_path, &format!(
+                "BOUNCE message we moved earlier (score {:.1}%, unsure) returned to the watched folder; re-moving to unsure folder",
+                score
+            ));
             if let Some(dest) = &filter_config.unsure_folder_id {
                 if filter_config.clear_exchange_scl {
                     clear_scl_on_item(mail_item, &debug_path);
@@ -929,6 +973,9 @@ unsafe fn handle_item_add(sink: &FolderItemsSink, mail_item: *mut c_void) {
         }
         // Score was ham — message should stay in watch folder
         log_debug(&debug_path, "  Previously filtered as ham (in-memory), skipping");
+        log_pipe(&debug_path, &format!(
+            "SKIP this message was already scored {:.1}% (ham) earlier this session; not re-scored", score
+        ));
         return;
     }
 
@@ -951,6 +998,7 @@ unsafe fn handle_item_add(sink: &FolderItemsSink, mail_item: *mut c_void) {
                 .unwrap_or_default();
             if headers.is_empty() && body.is_empty() {
                 log_debug(&debug_path, "  No content available, skipping");
+                log_pipe(&debug_path, "SKIP no MIME content, headers or body could be read from the item");
                 return;
             }
             let mut content = String::new();
@@ -1001,6 +1049,7 @@ unsafe fn handle_item_add(sink: &FolderItemsSink, mail_item: *mut c_void) {
             Ok(r) => r,
             Err(e) => {
                 log_debug_important(&debug_path, &format!("Classify error: {:?}", e));
+                log_pipe(&debug_path, &format!("CLASSIFY FAILED {:?}; message left in place", e));
                 return;
             }
         }
@@ -1021,6 +1070,12 @@ unsafe fn handle_item_add(sink: &FolderItemsSink, mail_item: *mut c_void) {
     log_debug(&debug_path, &format!(
         "  Spam threshold: {:.2}%, Unsure threshold: {:.2}%",
         filter_config.spam_threshold, filter_config.unsure_threshold
+    ));
+    log_pipe(&debug_path, &format!(
+        "CLASSIFY {} score={:.2}% (spam>={:.1}, unsure>={:.1}, {} bytes scored)",
+        classification_name, result.score_pct,
+        filter_config.spam_threshold, filter_config.unsure_threshold,
+        message_bytes.len()
     ));
 
     // Record the classification in the statistics manager and persist immediately.
@@ -1154,6 +1209,11 @@ unsafe fn handle_item_add(sink: &FolderItemsSink, mail_item: *mut c_void) {
 
     // Perform filter action (move/copy)
     use spambayes_config::FilterAction;
+    log_pipe(&debug_path, &format!(
+        "ACTION configured for {}: {:?} (destination {})",
+        classification_name, action,
+        if folder_id.is_some() { "set" } else { "NOT SET" }
+    ));
     match action {
         FilterAction::Move => {
             if let Some(dest_folder_id) = folder_id {
@@ -1185,6 +1245,10 @@ unsafe fn handle_item_add(sink: &FolderItemsSink, mail_item: *mut c_void) {
                     "  Action: MOVE but no {} folder configured, leaving in place",
                     classification_name
                 ));
+                log_pipe(&debug_path, &format!(
+                    "ACTION SKIPPED action is Move but no {} destination folder is configured; message left in place",
+                    classification_name
+                ));
             }
         }
         FilterAction::Copy => {
@@ -1212,10 +1276,17 @@ unsafe fn handle_item_add(sink: &FolderItemsSink, mail_item: *mut c_void) {
                 log_debug(&debug_path, &format!(
                     "  Action: COPY but no {} folder configured", classification_name
                 ));
+                log_pipe(&debug_path, &format!(
+                    "ACTION SKIPPED action is Copy but no {} destination folder is configured; message left in place",
+                    classification_name
+                ));
             }
         }
         FilterAction::Untouched => {
             log_debug(&debug_path, "  Action: UNTOUCHED (leave in place)");
+            log_pipe(&debug_path, &format!(
+                "ACTION {} is set to Untouched; message left in place", classification_name
+            ));
         }
     }
 
@@ -1242,6 +1313,9 @@ unsafe fn handle_item_add(sink: &FolderItemsSink, mail_item: *mut c_void) {
 
     log_debug(&debug_path, &format!(
         "  Processing COMPLETE for '{}'\n", subject
+    ));
+    log_pipe(&debug_path, &format!(
+        "DONE '{}' -> {} ({:.2}%)", subject, classification_name, result.score_pct
     ));
 }
 
@@ -1674,13 +1748,14 @@ pub unsafe fn move_item_to_folder(
     mail_item: *mut c_void,
     dest: &FolderId,
     debug_path: &str,
-) {
+) -> bool {
     // Get the MailItem's Application.GetNamespace("MAPI")
     let app = match dispatch_get(mail_item, "Application") {
         Ok(p) if !p.is_null() => p,
         _ => {
             log_debug(debug_path, "move_item: cannot get Application");
-            return;
+            log_pipe(debug_path, "MOVE FAILED cannot get MailItem.Application");
+            return false;
         }
     };
 
@@ -1690,7 +1765,8 @@ pub unsafe fn move_item_to_folder(
         Ok(p) if !p.is_null() => p,
         _ => {
             log_debug(debug_path, "move_item: cannot get MAPI namespace");
-            return;
+            log_pipe(debug_path, "MOVE FAILED cannot get MAPI namespace");
+            return false;
         }
     };
 
@@ -1704,8 +1780,9 @@ pub unsafe fn move_item_to_folder(
         Some(p) if !p.is_null() => p,
         _ => {
             log_debug(debug_path, "move_item: GetFolderFromID failed");
+            log_pipe(debug_path, "MOVE FAILED destination folder could not be resolved (stale folder ID? re-select the destination folder in the Manager)");
             release_dispatch(namespace);
-            return;
+            return false;
         }
     };
 
@@ -1714,9 +1791,10 @@ pub unsafe fn move_item_to_folder(
         Some(id) => id,
         None => {
             log_debug(debug_path, "move_item: cannot resolve Move DISPID");
+            log_pipe(debug_path, "MOVE FAILED cannot resolve MailItem.Move");
             release_dispatch(folder);
             release_dispatch(namespace);
-            return;
+            return false;
         }
     };
 
@@ -1732,7 +1810,7 @@ pub unsafe fn move_item_to_folder(
     };
 
     let vtbl = *(mail_item as *const *const IDispatchVtblRaw);
-    let _hr = ((*vtbl).invoke)(
+    let hr = ((*vtbl).invoke)(
         mail_item,
         dispid,
         &GUID::from_u128(0),
@@ -1746,6 +1824,17 @@ pub unsafe fn move_item_to_folder(
 
     release_dispatch(folder);
     release_dispatch(namespace);
+
+    if hr.0 == 0 {
+        log_pipe(debug_path, "MOVE OK MailItem.Move succeeded");
+        true
+    } else {
+        log_pipe(debug_path, &format!(
+            "MOVE FAILED MailItem.Move returned HRESULT={:#X}; message stays in the watched folder",
+            hr.0 as u32
+        ));
+        false
+    }
 }
 
 /// Delete a MailItem by calling MailItem.Delete().
@@ -1917,6 +2006,46 @@ pub unsafe fn setup_folder_hooks(
         "setup_folder_hooks: {} folders to watch", watch_folder_ids.len()
     ));
 
+    // Pipeline summary: the effective filter configuration and classifier state.
+    log_pipe(&debug_path, &format!(
+        "STARTUP build={} verbose={} watch_folders={}",
+        env!("SPAMBAYES_BUILD_ID"),
+        FOLDER_SINK_VERBOSE.load(Ordering::Relaxed),
+        watch_folder_ids.len()
+    ));
+    if let Ok(s) = state.lock() {
+        let f = &s.config.filter;
+        let dest = |id: &Option<FolderId>| if id.is_some() { "set" } else { "NOT SET" };
+        log_pipe(&debug_path, &format!(
+            "CONFIG enabled={} spam>={:.1} unsure>={:.1} spam_action={:?}->{} unsure_action={:?}->{} ham_action={:?}->{}",
+            f.enabled, f.spam_threshold, f.unsure_threshold,
+            f.spam_action, dest(&f.spam_folder_id),
+            f.unsure_action, dest(&f.unsure_folder_id),
+            f.ham_action, dest(&f.ham_folder_id)
+        ));
+        log_pipe(&debug_path, &format!(
+            "CONFIG use_cached_scores={} save_spam_info={} clear_exchange_scl={} wait_for_sync={} calendar_filtering={}",
+            f.use_cached_scores, f.save_spam_info, f.clear_exchange_scl,
+            f.timer_wait_for_sync, s.config.calendar.calendar_filtering_enabled
+        ));
+        if let Ok(fe) = s.filter_engine.lock() {
+            if let Ok(c) = fe.classifier().lock() {
+                log_pipe(&debug_path, &format!(
+                    "CLASSIFIER nham={} nspam={} tokens={}",
+                    c.nham(), c.nspam(), c.word_info().len()
+                ));
+                if c.nham() == 0 || c.nspam() == 0 {
+                    log_pipe(&debug_path, "WARNING classifier has no ham or no spam training; every message will score ~50% (Unsure/Ham)");
+                }
+            }
+        }
+        if f.spam_action == spambayes_config::FilterAction::Untouched
+            && f.unsure_action == spambayes_config::FilterAction::Untouched
+        {
+            log_pipe(&debug_path, "WARNING spam and unsure actions are both Untouched; nothing will ever be moved");
+        }
+    }
+
     // Get Application via CoCreateInstance("Outlook.Application")
     // The pointer passed from OnConnection doesn't reliably support
     // IDispatch::GetIDsOfNames for Outlook methods. Use CoCreateInstance
@@ -1924,6 +2053,7 @@ pub unsafe fn setup_folder_hooks(
     let app_ptr = get_outlook_application();
     if app_ptr.is_null() {
         log_debug(&debug_path, "setup_folder_hooks: cannot get Outlook.Application");
+        log_pipe(&debug_path, "HOOK FAILED cannot get Outlook.Application; no folders will be watched");
         return hooks;
     }
 
@@ -1934,6 +2064,7 @@ pub unsafe fn setup_folder_hooks(
         Ok(p) if !p.is_null() => p,
         _ => {
             log_debug(&debug_path, "setup_folder_hooks: cannot get MAPI namespace");
+            log_pipe(&debug_path, "HOOK FAILED cannot get MAPI namespace; no folders will be watched");
             release_dispatch(app_ptr);
             return hooks;
         }
@@ -1945,11 +2076,19 @@ pub unsafe fn setup_folder_hooks(
                 log_debug(&debug_path, &format!(
                     "Watching folder '{}' for new messages", hook.folder_name
                 ));
+                log_pipe(&debug_path, &format!(
+                    "HOOK OK watching '{}' for ItemAdd events", hook.folder_name
+                ));
                 hooks.push(hook);
             }
             None => {
                 log_debug(&debug_path, &format!(
                     "Failed to hook folder: store={}, entry={}",
+                    &folder_id.store_id.0[..8.min(folder_id.store_id.0.len())],
+                    &folder_id.entry_id.0[..8.min(folder_id.entry_id.0.len())]
+                ));
+                log_pipe(&debug_path, &format!(
+                    "HOOK FAILED folder store={}..., entry={}... (stale/unresolvable folder ID? re-select the watched folder in the Manager)",
                     &folder_id.store_id.0[..8.min(folder_id.store_id.0.len())],
                     &folder_id.entry_id.0[..8.min(folder_id.entry_id.0.len())]
                 ));
@@ -1987,6 +2126,11 @@ pub unsafe fn setup_folder_hooks(
     release_dispatch(app_ptr);
     log_debug(&debug_path, &format!(
         "setup_folder_hooks: {} hooks active", hooks.len()
+    ));
+    log_pipe(&debug_path, &format!(
+        "HOOKS ACTIVE {} of {} requested{}",
+        hooks.len(), watch_folder_ids.len(),
+        if hooks.is_empty() { " (NOTHING IS BEING WATCHED)" } else { "" }
     ));
     hooks
 }
@@ -2159,6 +2303,9 @@ unsafe fn scan_folder_items(
     log_debug(debug_path, &format!(
         "scan_folder_items: '{}' has {} items", folder_name, count
     ));
+    log_pipe(debug_path, &format!(
+        "STARTUP SCAN '{}' has {} existing items to check", folder_name, count
+    ));
 
     if count == 0 {
         return;
@@ -2231,6 +2378,10 @@ unsafe fn scan_folder_items(
         "scan_folder_items: '{}' processed={}, skipped={} (already scored)",
         folder_name, processed, skipped
     ));
+    log_pipe(debug_path, &format!(
+        "STARTUP SCAN '{}' done: processed={}, skipped={} (already scored ham)",
+        folder_name, processed, skipped
+    ));
 }
 
 /// Hook a single folder for ItemAdd events.
@@ -2242,16 +2393,18 @@ unsafe fn hook_single_folder(
     let debug_path = debug_log_path();
 
     // Namespace.GetFolderFromID(EntryID, StoreID)
-    let folder = dispatch_invoke_2bstr(
+    let folder = match dispatch_invoke_2bstr(
         namespace,
         "GetFolderFromID",
         &folder_id.entry_id.0,
         &folder_id.store_id.0,
-    )?;
-
-    if folder.is_null() {
-        return None;
-    }
+    ) {
+        Some(p) if !p.is_null() => p,
+        _ => {
+            log_pipe(&debug_path, "HOOK Namespace.GetFolderFromID failed for configured watch folder");
+            return None;
+        }
+    };
 
     // Get folder name for logging
     let folder_name = dispatch_get_string(folder, "Name")
@@ -2279,6 +2432,9 @@ unsafe fn hook_single_folder(
         Some(result) => result,
         None => {
             log_debug(&debug_path, "hook_single_folder: advise failed");
+            log_pipe(&debug_path, &format!(
+                "HOOK FAILED could not connect ItemAdd event sink to '{}'", folder_name
+            ));
             release_dispatch(items);
             return None;
         }
@@ -2568,6 +2724,12 @@ unsafe fn dispatch_invoke_2bstr(
     SysFreeString(bstr2);
 
     if hr.0 != 0 {
+        log_pipe(&debug_log_path(), &format!(
+            "COM {} failed: HRESULT={:#X} (entry_id len={} starts '{}', store_id len={} starts '{}')",
+            method_name, hr.0 as u32,
+            arg1.len(), &arg1[..arg1.len().min(8)],
+            arg2.len(), &arg2[..arg2.len().min(8)]
+        ));
         return None;
     }
 
@@ -2735,6 +2897,20 @@ fn log_debug(path: &str, msg: &str) {
         return;
     }
     write_log_line(path, msg);
+}
+
+/// Log a pipeline milestone to folder_monitor.log, regardless of verbosity.
+///
+/// Used for the "pickup → processing → action" trail so that a user whose
+/// verbosity is 0 can still see why a message was or was not filtered.
+/// Lines are tagged `[PIPE]` so they can be grepped out of the verbose trace.
+fn log_pipe(path: &str, msg: &str) {
+    write_log_line(path, &format!("[PIPE] {msg}"));
+}
+
+/// Public entry point for other modules to write a `[PIPE]` line.
+pub fn pipeline_log(msg: &str) {
+    log_pipe(&debug_log_path(), msg);
 }
 
 /// Log an important message (errors, lifecycle events) to folder_monitor.log.
