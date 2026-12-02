@@ -1,17 +1,19 @@
 ; SpamBayes Outlook Add-in Installer
 ; InnoSetup 6 script
 ; Builds a Windows installer that:
-;   - Installs the 64-bit DLL
+;   - Installs the 64-bit and 32-bit DLLs
+;   - Detects the installed Outlook bitness and registers only the matching
+;     DLL (both are installed/registered if the bitness cannot be detected)
 ;   - Registers the COM add-in via regsvr32
 ;   - Provides clean uninstall
 
 #define MyAppName "SpamBayes Outlook Add-in"
-#define MyAppVersion "0.3.0a9"
+#define MyAppVersion "0.3.0a11"
 ; Canonical SemVer string that matches the DLL's compiled-in CARGO_PKG_VERSION
 ; (env!("SPAMBAYES_VERSION")). Must be kept in sync with the workspace
 ; Cargo.toml `version` field. Used to stamp install_target_version into the
 ; user's INI so the add-in can detect a pending update that did not load.
-#define MyAppSemVer "0.3.0-alpha.9"
+#define MyAppSemVer "0.3.0-alpha.11"
 #define MyAppPublisher "SpamBayes Project"
 #define MyAppURL "https://github.com/cyberblob/SpamBayes_Rust"
 #define MyAppCopyright "Copyright (C) 2026 Douglas Farrell. Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0)."
@@ -53,14 +55,23 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 ; version after a manual install.
 Source: "..\target\x86_64-pc-windows-msvc\release\spambayes_addin.dll"; \
     DestDir: "{app}"; DestName: "spambayes_addin.dll"; \
-    Flags: ignoreversion regserver 64bit restartreplace uninsrestartdelete
-; 64-bit Manager GUI
+    Flags: ignoreversion regserver 64bit restartreplace uninsrestartdelete; Check: InstallX64Addin
+; 32-bit DLL (for 32-bit Outlook). Registered in the WOW64 registry view.
+; Placed beside the 64-bit DLL so it finds the shared 64-bit Manager/Clues exes.
+Source: "..\target\i686-pc-windows-msvc\release\spambayes_addin.dll"; \
+    DestDir: "{app}"; DestName: "spambayes_addin_x86.dll"; \
+    Flags: ignoreversion regserver 32bit restartreplace uninsrestartdelete; Check: InstallX86Addin
+; 64-bit Manager GUI (shared by both DLLs)
 Source: "..\target\x86_64-pc-windows-msvc\release\spambayes_manager.exe"; \
     DestDir: "{app}"; DestName: "spambayes_manager.exe"; \
     Flags: ignoreversion
 ; 64-bit Clues Viewer
 Source: "..\target\x86_64-pc-windows-msvc\release\spambayes_clues.exe"; \
     DestDir: "{app}"; DestName: "spambayes_clues.exe"; \
+    Flags: ignoreversion
+; Python -> Rust migration / rollback tool (console)
+Source: "..\target\x86_64-pc-windows-msvc\release\spambayes_migrate.exe"; \
+    DestDir: "{app}"; DestName: "spambayes_migrate.exe"; \
     Flags: ignoreversion
 ; GTK4 bundle (flat — DLLs next to the add-in DLL for load-time linking)
 Source: "..\gtk4-bundle\x64\*.dll"; \
@@ -81,6 +92,8 @@ Source: "..\..\Outlook2000\images\recover_ham.bmp"; \
 
 [Icons]
 Name: "{group}\SpamBayes Manager"; Filename: "{app}\spambayes_manager.exe"
+Name: "{group}\Roll back to Python SpamBayes"; Filename: "{app}\spambayes_migrate.exe"; \
+    Parameters: "rollback --pause"; Check: ShowRollbackShortcut
 Name: "{group}\Uninstall SpamBayes"; Filename: "{uninstallexe}"
 
 [INI]
@@ -99,6 +112,70 @@ Filename: "{localappdata}\SpamBayes\default.ini"; Section: "Update"; \
     Flags: uninsdeleteentry
 
 [Code]
+// --- Outlook bitness detection --------------------------------------------
+//
+// 32-bit Outlook only loads the 32-bit DLL (WOW64 registry view); 64-bit
+// Outlook only loads the 64-bit DLL. We read the "Bitness" value Office
+// writes under HKLM\SOFTWARE\Microsoft\Office\<ver>\Outlook (in whichever
+// registry view it lives) and fall back to the Click-to-Run "Platform"
+// value. If nothing is found we install and register BOTH DLLs, which is
+// harmless: each Outlook only loads the one matching its own registry view.
+var
+  OutlookBitnessChecked: Boolean;
+  OutlookHas32: Boolean;
+  OutlookHas64: Boolean;
+
+procedure NoteBitness(Value: String);
+begin
+  Value := Lowercase(Value);
+  if Value = 'x86' then
+    OutlookHas32 := True
+  else if Value = 'x64' then
+    OutlookHas64 := True;
+end;
+
+procedure DetectOutlookBitness();
+var
+  Versions: array[0..2] of String;
+  I: Integer;
+  Val: String;
+begin
+  if OutlookBitnessChecked then
+    Exit;
+  OutlookBitnessChecked := True;
+  Versions[0] := '16.0';
+  Versions[1] := '15.0';
+  Versions[2] := '14.0';
+  for I := 0 to 2 do
+  begin
+    if RegQueryStringValue(HKLM64, 'SOFTWARE\Microsoft\Office\' + Versions[I] +
+      '\Outlook', 'Bitness', Val) then
+      NoteBitness(Val);
+    if RegQueryStringValue(HKLM32, 'SOFTWARE\Microsoft\Office\' + Versions[I] +
+      '\Outlook', 'Bitness', Val) then
+      NoteBitness(Val);
+  end;
+  if not (OutlookHas32 or OutlookHas64) then
+  begin
+    if RegQueryStringValue(HKLM64,
+      'SOFTWARE\Microsoft\Office\ClickToRun\Configuration', 'Platform', Val) then
+      NoteBitness(Val);
+  end;
+  Log('Outlook bitness detection: 32-bit=' + IntToStr(Ord(OutlookHas32)) +
+    ' 64-bit=' + IntToStr(Ord(OutlookHas64)));
+end;
+
+function InstallX64Addin(): Boolean;
+begin
+  DetectOutlookBitness();
+  Result := OutlookHas64 or not OutlookHas32;
+end;
+
+function InstallX86Addin(): Boolean;
+begin
+  DetectOutlookBitness();
+  Result := OutlookHas32 or not OutlookHas64;
+end;
 // --- Outlook running-state detection -------------------------------------
 //
 // The add-in DLL is memory-mapped by OUTLOOK.EXE while it is running, so
@@ -207,8 +284,121 @@ begin
       'OUTLOOK.EXE), then run the installer again.';
 end;
 
+// --- Migration from the Python SpamBayes add-in --------------------------
+//
+// The Python add-in keeps its settings (<profile>.ini) and classifier
+// (default_bayes_database.*) in %APPDATA%\SpamBayes, or in its install folder
+// (C:\spambayes) when that lookup failed. If either is found, or the Python
+// COM add-in is still registered, a wizard page offers to run
+// spambayes_migrate.exe after the files are installed. The tool copies the data
+// into %LOCALAPPDATA%\SpamBayes, unregisters the Python add-in, and saves a
+// backup so "Roll back to Python SpamBayes" can undo it.
+const
+  PyClsidKey = 'CLSID\{3556EDEE-FC91-4cf2-A0E4-7489747BAB10}';
+
+var
+  MigratePage: TInputOptionWizardPage;
+  PythonFound: Boolean;
+  MigrationDone: Boolean;
+
+function DirHasPythonData(Dir: String): Boolean;
+begin
+  Result := FileExists(Dir + '\default_bayes_database.db.dir') or
+            FileExists(Dir + '\default_bayes_database.db') or
+            FileExists(Dir + '\default_bayes_database.pck') or
+            FileExists(Dir + '\Outlook.ini');
+end;
+
+function PythonAddinRegistered(): Boolean;
+begin
+  Result := RegKeyExists(HKLM64, 'SOFTWARE\Classes\' + PyClsidKey) or
+            RegKeyExists(HKLM32, 'SOFTWARE\Classes\' + PyClsidKey) or
+            RegKeyExists(HKCU64, 'SOFTWARE\Classes\' + PyClsidKey) or
+            RegKeyExists(HKCU32, 'SOFTWARE\Classes\' + PyClsidKey);
+end;
+
+// [Icons] are created before ssPostInstall, so this is decided from the
+// wizard choice (or an earlier migration's backup), not from the run itself.
+function ShowRollbackShortcut(): Boolean;
+begin
+  Result := DirExists(ExpandConstant('{localappdata}\SpamBayes\migration_backup'));
+  if PythonFound and (MigratePage <> nil) then
+    Result := Result or MigratePage.Values[0];
+end;
+
+procedure InitializeWizard();
+var
+  RustDataExists: Boolean;
+  Note: String;
+begin
+  PythonFound := DirHasPythonData(ExpandConstant('{userappdata}\SpamBayes')) or
+                 DirHasPythonData('C:\spambayes') or
+                 PythonAddinRegistered();
+  Log('Python SpamBayes detected: ' + IntToStr(Ord(PythonFound)));
+  if not PythonFound then
+    Exit;
+
+  RustDataExists := FileExists(ExpandConstant('{localappdata}\SpamBayes\spambayes.db'));
+  Note := 'Settings and training data are copied; the Python files are not changed. ' +
+    'The Python COM add-in is unregistered so only one SpamBayes filters your mail. ' +
+    'A backup is kept, and "Roll back to Python SpamBayes" in the Start menu undoes this.';
+  if RustDataExists then
+    Note := Note + #13#10#13#10 +
+      'You already have Rust SpamBayes settings and training data. Migrating replaces them ' +
+      '(they are backed up first).';
+
+  MigratePage := CreateInputOptionPage(wpSelectTasks,
+    'Move from Python SpamBayes',
+    'An existing Python SpamBayes add-in was found.',
+    Note, False, False);
+  MigratePage.Add('Import Python SpamBayes settings and training data, and unregister the Python add-in');
+  // Don't overwrite existing Rust training by default.
+  MigratePage.Values[0] := not RustDataExists;
+end;
+
+function MigrationSources(): String;
+begin
+  Result := '--source "' + ExpandConstant('{userappdata}\SpamBayes') + '"';
+  if DirExists('C:\spambayes') then
+    Result := Result + ' --source "C:\spambayes"';
+end;
+
+procedure RunMigration();
+var
+  ResultCode: Integer;
+  Params: String;
+begin
+  Params := 'migrate ' + MigrationSources() +
+    ' --data-dir "' + ExpandConstant('{localappdata}\SpamBayes') + '"';
+  Log('Running spambayes_migrate ' + Params);
+  WizardForm.StatusLabel.Caption := 'Moving settings from Python SpamBayes...';
+  if not Exec(ExpandConstant('{app}\spambayes_migrate.exe'), Params, '',
+              SW_HIDE, ewWaitUntilTerminated, ResultCode) then
+    ResultCode := -1;
+  Log('spambayes_migrate exit code: ' + IntToStr(ResultCode));
+  case ResultCode of
+    0: MigrationDone := True;
+    1: Log('Nothing to migrate.');
+  else
+    begin
+      MigrationDone := True;
+      SuppressibleMsgBox(
+        'Moving from Python SpamBayes did not fully complete (code ' + IntToStr(ResultCode) + ').' + #13#10 +
+        'Anything that was changed was backed up. See the setup log for details, or run' + #13#10 +
+        '"' + ExpandConstant('{app}\spambayes_migrate.exe') + '" detect' + #13#10 +
+        'from a command prompt. Use "Roll back to Python SpamBayes" to undo.',
+        mbError, MB_OK, IDOK);
+    end;
+  end;
+end;
+
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
+  // Migration runs after the Rust DLL is registered, so the shared ProgID
+  // already points at the Rust add-in and only the Python CLSID is removed.
+  if (CurStep = ssPostInstall) and PythonFound and (MigratePage <> nil) and
+     MigratePage.Values[0] then
+    RunMigration();
   // No PATH changes needed — the DLL has no GTK4 dependencies.
   // The Manager EXE finds GTK4 DLLs in its own directory.
 end;
@@ -217,6 +407,9 @@ end;
 ; Unregister 64-bit DLL
 Filename: "{sys}\regsvr32.exe"; Parameters: "/s /u ""{app}\spambayes_addin.dll"""; \
     Flags: 64bit; RunOnceId: "unreg64"
+; Unregister 32-bit DLL
+Filename: "{syswow64}\regsvr32.exe"; Parameters: "/s /u ""{app}\spambayes_addin_x86.dll"""; \
+    Flags: 32bit; RunOnceId: "unreg32"
 
 [UninstallDelete]
 Type: filesandordirs; Name: "{app}"

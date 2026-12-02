@@ -29,18 +29,18 @@ pub const CURRENT_BUILD_ID: &str = env!("SPAMBAYES_BUILD_ID");
 /// Example JSON:
 /// ```json
 /// {
-///   "version": "0.3.0-alpha.9",
+///   "version": "0.3.0-alpha.11",
 ///   "build_number": 1752500000,
 ///   "release_date": "2026-07-14",
 ///   "download_url": "https://github.com/cyberblob/SpamBayes_Rust/releases/latest",
-///   "installer_url": "https://github.com/cyberblob/SpamBayes_Rust/releases/download/v0.3.0-alpha.9/SpamBayes_Outlook_Setup_0.3.0a9.exe",
+///   "installer_url": "https://github.com/cyberblob/SpamBayes_Rust/releases/download/v0.3.0-alpha.11/SpamBayes_Outlook_Setup_0.3.0a11.exe",
 ///   "release_notes": "Bug fixes and performance improvements.",
 ///   "min_version": "0.2.0"
 /// }
 /// ```
 #[derive(Debug, Clone, Deserialize)]
 pub struct VersionManifest {
-    /// The latest available semantic version (e.g., "0.3.0-alpha.9").
+    /// The latest available semantic version (e.g., "0.3.0-alpha.11").
     pub version: String,
     /// The build number (Unix timestamp) of the latest release.
     /// Used for detecting rebuilds of the same version.
@@ -247,6 +247,8 @@ fn prerelease_type_order(type_name: &str) -> u32 {
 // ─── Tests ───────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
+// Test fixtures use a fixed version on purpose; bump_version.ps1 only edits
+// the doc-comment examples above this module, never these tests.
 mod tests {
     use super::*;
 
@@ -284,11 +286,11 @@ mod tests {
     #[test]
     fn test_parse_manifest_json() {
         let json = r#"{
-            "version": "0.3.0-alpha.9",
+            "version": "0.3.0-alpha.6",
             "build_number": 1752500000,
             "release_date": "2026-07-14",
             "download_url": "https://github.com/cyberblob/SpamBayes_Rust/releases/latest",
-            "installer_url": "https://github.com/cyberblob/SpamBayes_Rust/releases/download/v0.3.0-alpha.9/Setup.exe",
+            "installer_url": "https://github.com/cyberblob/SpamBayes_Rust/releases/download/v0.3.0-alpha.6/Setup.exe",
             "release_notes": "Bug fixes.",
             "min_version": "0.2.0"
         }"#;
@@ -306,7 +308,7 @@ mod tests {
     #[test]
     fn test_parse_manifest_minimal_json() {
         // Only required fields.
-        let json = r#"{"version": "0.3.0-alpha.9", "build_number": 12345}"#;
+        let json = r#"{"version": "0.3.0-alpha.6", "build_number": 12345}"#;
         let manifest = VersionManifest::from_json(json).unwrap();
         assert_eq!(manifest.version, "0.3.0-alpha.6");
         assert_eq!(manifest.build_number, 12345);

@@ -53,6 +53,30 @@ impl PickleImporter {
         Self::parse_pickle(&data)
     }
 
+    /// Parse a pickle holding a flat tuple of integers, such as the
+    /// `(spamcount, hamcount)` record stored per token in a Python dbm
+    /// database or the `(version, nspam, nham)` state record.
+    ///
+    /// # Errors
+    ///
+    /// Returns `StorageError::Corrupted` if the data is not such a tuple.
+    pub fn parse_int_tuple(data: &[u8]) -> Result<Vec<i64>, StorageError> {
+        let mut vm = PickleVm::new(data);
+        match vm.execute()? {
+            PickleValue::Tuple(items) => items
+                .iter()
+                .map(|v| {
+                    v.as_int().ok_or_else(|| {
+                        StorageError::Corrupted("tuple element is not an integer".to_string())
+                    })
+                })
+                .collect(),
+            _ => Err(StorageError::Corrupted(
+                "pickle is not a tuple".to_string(),
+            )),
+        }
+    }
+
     /// Parse pickle bytes into classifier state and token map.
     ///
     /// This is the core parsing logic, separated from file I/O for testability.
@@ -346,6 +370,25 @@ impl<'a> PickleVm<'a> {
                 b']' => self.stack.push(PickleValue::Tuple(Vec::new())), // EMPTY_LIST (treat as tuple)
                 b'a' => self.op_append()?,
                 b'e' => self.op_appends()?,
+                // Protocol 4 (Python 3.8+ default for shelve/pickle.dumps).
+                0x95 => {
+                    // FRAME: 8-byte length hint, informational only
+                    self.read_bytes(8)?;
+                }
+                0x94 => {
+                    // MEMOIZE: store top of stack under the next free memo index
+                    if let Some(val) = self.stack.last() {
+                        let idx = u32::try_from(self.memo.len()).unwrap_or(u32::MAX);
+                        self.memo.insert(idx, val.clone());
+                    }
+                }
+                0x8c => {
+                    // SHORT_BINUNICODE: 1-byte length + UTF-8 data
+                    let len = self.read_byte()? as usize;
+                    let bytes = self.read_bytes(len)?;
+                    let s = String::from_utf8_lossy(bytes).into_owned();
+                    self.stack.push(PickleValue::String(s));
+                }
                 _ => {
                     return Err(StorageError::Corrupted(format!(
                         "unsupported pickle opcode 0x{:02x} at position {}",

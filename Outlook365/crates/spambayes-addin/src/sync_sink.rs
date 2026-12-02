@@ -7,7 +7,7 @@
 //!
 //! The event source interface is `SyncObjectEvents`:
 //! IID: {00063085-0000-0000-C000-000000000046}
-//! DISPIDs: SyncStart = 0xF001, SyncEnd = 0xF002
+//! DISPIDs: SyncStart = 0xF001, Progress = 0xF002, OnError = 0xF003, SyncEnd = 0xF004
 
 use std::ffi::c_void;
 use std::ptr;
@@ -26,7 +26,13 @@ const IID_SYNC_OBJECT_EVENTS: GUID = GUID::from_u128(
 );
 
 /// DISPID for SyncEnd event.
-const DISPID_SYNC_END: i32 = 0xF002;
+const DISPID_SYNC_END: i32 = 0xF004;
+/// DISPID for SyncStart event.
+const DISPID_SYNC_START: i32 = 0xF001;
+/// DISPID for Progress event.
+const DISPID_PROGRESS: i32 = 0xF002;
+/// DISPID for OnError event.
+const DISPID_ON_ERROR: i32 = 0xF003;
 
 /// IID for IConnectionPointContainer: {B196B284-BAB4-101A-B69C-00AA00341D07}
 const IID_ICONNECTION_POINT_CONTAINER: GUID = GUID::from_u128(
@@ -147,7 +153,7 @@ struct IConnectionPointVtbl {
 
 /// COM event sink for Outlook `SyncObject.SyncEnd` events.
 ///
-/// When `SyncEnd` fires (DISPID 0xF002), the sink sets `SYNC_COMPLETE`
+/// When `SyncEnd` fires (DISPID 0xF004), the sink sets `SYNC_COMPLETE`
 /// to `true` and invokes the on-complete callback (which drains the
 /// sync-pending queue).
 #[repr(C)]
@@ -229,42 +235,94 @@ unsafe extern "system" fn sync_sink_get_ids_of_names(
     HRESULT(0x80020006_u32 as i32) // DISP_E_UNKNOWNNAME
 }
 
-/// The main event handler. Outlook calls this when SyncStart or SyncEnd fires.
+/// The main event handler. Outlook calls this for every `SyncObjectEvents`
+/// event (SyncStart, Progress, OnError, SyncEnd).
 ///
-/// We only care about SyncEnd (DISPID 0xF002). When received, we mark
-/// sync as complete and immediately drain the pending queue.
+/// Every event is logged by name. SyncStart/Progress/OnError count as sync
+/// activity and restart the quiet-period fallback timer. SyncEnd marks sync
+/// complete, cancels both fallback timers, and drains the pending queue.
 unsafe extern "system" fn sync_sink_invoke(
     _this: *mut c_void,
     disp_id: i32,
     _riid: *const GUID,
     _lcid: u32,
     _flags: u16,
-    _params: *mut DispParams,
+    params: *mut DispParams,
     _result: *mut Variant,
     _excep: *mut c_void,
     _arg_err: *mut u32,
 ) -> HRESULT {
     let log_path = sync_log_path();
 
-    if disp_id == DISPID_SYNC_END {
-        log_sync(&log_path, "SyncEnd event received — marking sync complete and draining queue");
-        force_sync_complete();
-        // Drain the sync-pending queue immediately. This is safe because
-        // SyncEnd fires on the STA thread (same thread as ItemAdd events).
-        crate::folder_sink::drain_sync_queue();
-        // Kill the timeout timer since sync completed normally.
-        {
-            use windows::Win32::UI::WindowsAndMessaging::KillTimer;
-            use windows::Win32::Foundation::HWND;
-            KillTimer(HWND::default(), 0x5B08).ok(); // SYNC_TIMEOUT_TIMER_ID
+    match disp_id {
+        DISPID_SYNC_END => {
+            let was_complete = is_sync_complete();
+            log_sync(&log_path, &format!(
+                "SyncEnd event received (already_complete={was_complete}) — marking sync complete and draining queue"
+            ));
+            force_sync_complete();
+            // Sync completed normally: cancel both fallback timers.
+            crate::addin_core::SYNC_TIMEOUT_TIMER.kill();
+            crate::addin_core::SYNC_QUIET_TIMER.kill();
+            // Drain the sync-pending queue immediately. This is safe because
+            // SyncEnd fires on the STA thread (same thread as ItemAdd events).
+            crate::folder_sink::drain_sync_queue();
         }
-    } else {
-        log_sync(&log_path, &format!(
-            "SyncObjectEvents DISPID=0x{:X} received (ignored)", disp_id
-        ));
+        DISPID_SYNC_START => {
+            log_sync(&log_path, "SyncStart event received");
+            crate::addin_core::note_sync_activity();
+        }
+        DISPID_PROGRESS => {
+            // Progress(State, Description, Value, Max): args arrive in
+            // reverse order, so Description is rgvarg[2].
+            let desc = param_string(params, 2).unwrap_or_default();
+            log_sync(&log_path, &format!("Progress event received: \"{desc}\""));
+            crate::addin_core::note_sync_activity();
+        }
+        DISPID_ON_ERROR => {
+            // OnError(Code, Description): Description is rgvarg[0].
+            let desc = param_string(params, 0).unwrap_or_default();
+            log_sync(&log_path, &format!("OnError event received: \"{desc}\""));
+            crate::addin_core::note_sync_activity();
+        }
+        other => {
+            log_sync(&log_path, &format!(
+                "SyncObjectEvents DISPID=0x{other:X} received (unknown, ignored)"
+            ));
+        }
     }
 
     HRESULT(0) // S_OK
+}
+
+/// Read a BSTR argument from an event's DISPPARAMS. `index` is into the
+/// reversed `rgvarg` array. Handles both `VT_BSTR` and `VT_BYREF|VT_BSTR`.
+unsafe fn param_string(params: *mut DispParams, index: u32) -> Option<String> {
+    const VT_BSTR: u16 = 8;
+    const VT_BYREF: u16 = 0x4000;
+    if params.is_null() {
+        return None;
+    }
+    let p = &*params;
+    if p.rgvarg.is_null() || index >= p.c_args {
+        return None;
+    }
+    let v = &*p.rgvarg.add(index as usize);
+    let raw = v.data.as_ptr().cast::<*const u16>().read_unaligned();
+    let bstr = if v.vt == VT_BSTR {
+        raw
+    } else if v.vt == (VT_BYREF | VT_BSTR) && !raw.is_null() {
+        *raw.cast::<*const u16>()
+    } else {
+        return None;
+    };
+    if bstr.is_null() {
+        return Some(String::new());
+    }
+    // The BSTR byte-length prefix sits in the 4 bytes before the pointer.
+    let byte_len = bstr.cast::<u8>().sub(4).cast::<u32>().read_unaligned() as usize;
+    let chars = std::slice::from_raw_parts(bstr, byte_len / 2);
+    Some(String::from_utf16_lossy(chars))
 }
 
 // ─── SyncHook (connection lifecycle) ─────────────────────────────────────────
@@ -429,6 +487,16 @@ unsafe fn setup_sync_hook_with_app(app_ptr: *mut c_void, release_app: bool) -> O
     match result {
         Some((cp_ptr, cookie)) => {
             log_sync(&log_path, "setup_sync_hook: SyncEnd hook established successfully");
+            // Exchange cached-mode background sync raises no SyncObject
+            // events, so start a Send/Receive on this group. Its SyncEnd
+            // tells us the startup sync has finished.
+            match dispatch_invoke_method(sync_obj, "Start", &[]) {
+                Ok(_) => log_sync(&log_path, "setup_sync_hook: SyncObject.Start() called, waiting for SyncEnd"),
+                Err(hr) => log_sync(&log_path, &format!(
+                    "setup_sync_hook: SyncObject.Start() failed (HRESULT={:#X}), relying on quiet-period/timeout fallback",
+                    hr.0 as u32
+                )),
+            }
             Some(SyncHook {
                 sync_object_ptr: sync_obj,
                 connection_point: cp_ptr,

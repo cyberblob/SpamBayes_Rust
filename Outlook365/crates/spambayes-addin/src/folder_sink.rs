@@ -614,6 +614,8 @@ unsafe fn handle_item_add(sink: &FolderItemsSink, mail_item: *mut c_void) {
                     queue.len()
                 ));
             }
+            // New mail is still arriving: restart the quiet-period timer.
+            crate::addin_core::note_sync_activity();
             return;
         }
     }
@@ -2895,8 +2897,36 @@ use spambayes_mapi::MsgStoreError;
 /// Implements [`CleanupMessage`] by reading the cleanup timestamp from
 /// UserProperties and calling MailItem.Delete().
 struct MapiCleanupMessage {
-    /// The MailItem IDispatch pointer.
+    /// The MailItem IDispatch pointer. Released once in `Drop`, then nulled.
     mail_item: *mut c_void,
+    /// Shared with the batch provider; incremented on each successful delete
+    /// so the provider can tell how far the collection shifted.
+    deleted_counter: Option<Arc<AtomicU32>>,
+}
+
+/// Number of `MapiCleanupMessage` releases (test seam).
+#[cfg(test)]
+static CLEANUP_RELEASE_COUNT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Release a cleanup MailItem pointer. Under test this only counts the call.
+unsafe fn release_cleanup_item(p: *mut c_void) {
+    #[cfg(test)]
+    {
+        CLEANUP_RELEASE_COUNT.fetch_add(1, Ordering::SeqCst);
+        let _ = p;
+    }
+    #[cfg(not(test))]
+    release_dispatch(p);
+}
+
+impl Drop for MapiCleanupMessage {
+    fn drop(&mut self) {
+        if !self.mail_item.is_null() {
+            unsafe { release_cleanup_item(self.mail_item) };
+            self.mail_item = ptr::null_mut();
+        }
+    }
 }
 
 impl CleanupMessage for MapiCleanupMessage {
@@ -2946,7 +2976,13 @@ impl CleanupMessage for MapiCleanupMessage {
     fn delete(&mut self) -> Result<(), MsgStoreError> {
         unsafe {
             match crate::com_invoke::dispatch_invoke_method(self.mail_item, "Delete", &[]) {
-                Ok(_) => Ok(()),
+                Ok(p) => {
+                    release_dispatch(p);
+                    if let Some(c) = &self.deleted_counter {
+                        c.fetch_add(1, Ordering::SeqCst);
+                    }
+                    Ok(())
+                }
                 Err(_) => Err(MsgStoreError::ReadOnly("cleanup delete failed".to_string())),
             }
         }
@@ -3213,12 +3249,310 @@ fn date_to_unix_timestamp(year: i64, month: i64, day: i64) -> i64 {
 pub struct MapiCleanupProvider {
     /// The Outlook Application pointer (for accessing MAPI namespace).
     app_ptr: Option<*mut c_void>,
+    /// Batch state: the (possibly restricted) Items collection. Released in `Drop`.
+    items: *mut c_void,
+    /// Batch state: shared count of successful deletes by returned messages.
+    deleted_counter: Arc<AtomicU32>,
+    /// Batch state: items returned by the previous `next_batch` call.
+    last_returned: u32,
+    /// Batch state: items that stay in the collection (not deleted) and
+    /// must be skipped when restarting from `GetFirst`.
+    kept: u32,
+    /// Batch state: next call must restart from `GetFirst`.
+    restart: bool,
+    /// Batch state: collection exhausted.
+    finished: bool,
+}
+
+/// Maximum number of cleanup items opened per batch tick.
+pub const CLEANUP_BATCH_SIZE: usize = 200;
+
+/// Minimum interval between runs that skip the `ReceivedTime` pre-filter
+/// so items without `ReceivedTime` get evaluated (24 hours, in seconds).
+pub const FULL_SCAN_INTERVAL: i64 = 24 * 60 * 60;
+
+/// Unix time (seconds) of the last run that skipped the pre-filter.
+static LAST_FULL_SCAN: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+
+/// Set once the Restrict fallback has been logged.
+static RESTRICT_FALLBACK_LOGGED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Format a local date/time as Outlook's `Restrict` expects:
+/// `MM/dd/yyyy hh:mm AM/PM` (US format, 12-hour clock). `hour24` is 0..=23.
+#[must_use]
+pub fn format_restrict_date(year: u16, month: u16, day: u16, hour24: u16, minute: u16) -> String {
+    let (h12, ampm) = match hour24 {
+        0 => (12, "AM"),
+        1..=11 => (hour24, "AM"),
+        12 => (12, "PM"),
+        _ => (hour24 - 12, "PM"),
+    };
+    format!("{month:02}/{day:02}/{year:04} {h12:02}:{minute:02} {ampm}")
+}
+
+/// Build the `Restrict` filter for a cutoff given as local date/time parts.
+#[must_use]
+pub fn build_restrict_filter(year: u16, month: u16, day: u16, hour24: u16, minute: u16) -> String {
+    format!(
+        "[ReceivedTime] <= '{}'",
+        format_restrict_date(year, month, day, hour24, minute)
+    )
+}
+
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+struct RawSystemTime {
+    year: u16,
+    month: u16,
+    day_of_week: u16,
+    day: u16,
+    hour: u16,
+    minute: u16,
+    second: u16,
+    milliseconds: u16,
+}
+
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+struct RawFileTime {
+    low: u32,
+    high: u32,
+}
+
+extern "system" {
+    fn FileTimeToSystemTime(ft: *const RawFileTime, st: *mut RawSystemTime) -> i32;
+    fn SystemTimeToTzSpecificLocalTime(
+        tz: *const c_void,
+        utc: *const RawSystemTime,
+        local: *mut RawSystemTime,
+    ) -> i32;
+}
+
+/// Build the Restrict filter for a Unix cutoff, expressed in local time.
+///
+/// The cutoff is rounded up to the next minute so the pre-filter is a
+/// superset of the exact retention check.
+fn restrict_filter_for_cutoff(cutoff: i64) -> Option<String> {
+    let rounded = cutoff.checked_add(59)?.checked_div(60)?.checked_mul(60)?;
+    let ticks = rounded.checked_add(11_644_473_600)?.checked_mul(10_000_000)?;
+    if ticks < 0 {
+        return None;
+    }
+    let ft = RawFileTime {
+        low: (ticks as u64 & 0xFFFF_FFFF) as u32,
+        high: ((ticks as u64) >> 32) as u32,
+    };
+    let mut utc = RawSystemTime::default();
+    let mut local = RawSystemTime::default();
+    unsafe {
+        if FileTimeToSystemTime(&ft, &mut utc) == 0 {
+            return None;
+        }
+        if SystemTimeToTzSpecificLocalTime(ptr::null(), &utc, &mut local) == 0 {
+            return None;
+        }
+    }
+    Some(build_restrict_filter(local.year, local.month, local.day, local.hour, local.minute))
 }
 
 impl MapiCleanupProvider {
     /// Create a new provider. `app_ptr` is the stored Application IDispatch.
     pub fn new(app_ptr: Option<*mut c_void>) -> Self {
-        Self { app_ptr }
+        Self {
+            app_ptr,
+            items: ptr::null_mut(),
+            deleted_counter: Arc::new(AtomicU32::new(0)),
+            last_returned: 0,
+            kept: 0,
+            restart: true,
+            finished: false,
+        }
+    }
+
+    /// Release the batch `Items` pointer, if any.
+    fn release_items(&mut self) {
+        if !self.items.is_null() {
+            unsafe { release_dispatch(self.items) };
+            self.items = ptr::null_mut();
+        }
+    }
+
+    /// Open the spam folder's `Items` collection (owned reference).
+    unsafe fn open_items(&self, folder_id: &FolderId) -> Result<*mut c_void, MsgStoreError> {
+        let fresh = get_outlook_application();
+        let (app, release_app) = if fresh.is_null() {
+            match self.app_ptr {
+                Some(p) if !p.is_null() => (p, false),
+                _ => {
+                    return Err(MsgStoreError::ReadOnly(
+                        "cannot get Outlook Application".to_string(),
+                    ))
+                }
+            }
+        } else {
+            (fresh, true)
+        };
+        let done = |r: Result<*mut c_void, MsgStoreError>| {
+            if release_app {
+                release_dispatch(app);
+            }
+            r
+        };
+
+        let namespace = match crate::com_invoke::dispatch_invoke_method(
+            app,
+            "GetNamespace",
+            &[VariantArg::BStr("MAPI")],
+        ) {
+            Ok(p) if !p.is_null() => p,
+            _ => return done(Err(MsgStoreError::ReadOnly("cannot get MAPI namespace".to_string()))),
+        };
+        let folder = match dispatch_invoke_2bstr(
+            namespace,
+            "GetFolderFromID",
+            &folder_id.entry_id.0,
+            &folder_id.store_id.0,
+        ) {
+            Some(p) if !p.is_null() => p,
+            _ => {
+                release_dispatch(namespace);
+                return done(Err(MsgStoreError::ReadOnly("GetFolderFromID failed".to_string())));
+            }
+        };
+        let items = dispatch_get(folder, "Items");
+        release_dispatch(folder);
+        release_dispatch(namespace);
+        match items {
+            Ok(p) if !p.is_null() => done(Ok(p)),
+            _ => done(Err(MsgStoreError::ReadOnly("cannot get Items collection".to_string()))),
+        }
+    }
+}
+
+impl Drop for MapiCleanupProvider {
+    fn drop(&mut self) {
+        self.release_items();
+    }
+}
+
+impl crate::filter::BatchCleanupProvider for MapiCleanupProvider {
+    fn begin(&mut self, folder_id: &FolderId, cutoff: i64) -> Result<(), MsgStoreError> {
+        self.release_items();
+        self.deleted_counter.store(0, Ordering::SeqCst);
+        self.last_returned = 0;
+        self.kept = 0;
+        self.restart = true;
+        self.finished = false;
+
+        unsafe {
+            let items = self.open_items(folder_id)?;
+
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs() as i64);
+            let last = LAST_FULL_SCAN.load(Ordering::SeqCst);
+            if now.saturating_sub(last) >= FULL_SCAN_INTERVAL {
+                // Full pass: no pre-filter, so items without ReceivedTime are evaluated.
+                LAST_FULL_SCAN.store(now, Ordering::SeqCst);
+                self.items = items;
+                return Ok(());
+            }
+
+            let mut restricted: *mut c_void = ptr::null_mut();
+            if let Some(filter) = restrict_filter_for_cutoff(cutoff) {
+                if let Ok(p) = crate::com_invoke::dispatch_invoke_method(
+                    items,
+                    "Restrict",
+                    &[VariantArg::BStr(&filter)],
+                ) {
+                    restricted = p;
+                }
+            }
+
+            let use_restricted = if restricted.is_null() {
+                false
+            } else {
+                let rc = get_items_count(restricted).unwrap_or(0);
+                if rc == 0 && get_items_count(items).unwrap_or(0) > 0 {
+                    // Unreliable store: Restrict returned nothing for a non-empty folder.
+                    false
+                } else {
+                    true
+                }
+            };
+
+            if use_restricted {
+                release_dispatch(items);
+                self.items = restricted;
+            } else {
+                release_dispatch(restricted);
+                if !RESTRICT_FALLBACK_LOGGED.swap(true, Ordering::SeqCst) {
+                    log_debug_important(
+                        &debug_log_path(),
+                        "cleanup: Items.Restrict failed or returned no rows; using unrestricted iteration",
+                    );
+                }
+                self.items = items;
+            }
+        }
+        Ok(())
+    }
+
+    fn next_batch(&mut self, max: usize) -> Result<Vec<Box<dyn CleanupMessage>>, MsgStoreError> {
+        let mut batch: Vec<Box<dyn CleanupMessage>> = Vec::new();
+        if self.finished || self.items.is_null() {
+            return Ok(batch);
+        }
+
+        // Account for the previous batch: deleted items left the collection,
+        // everything else stays and must be skipped on restart.
+        let deleted = self.deleted_counter.swap(0, Ordering::SeqCst);
+        self.kept += self.last_returned.saturating_sub(deleted);
+        if deleted > 0 {
+            self.restart = true;
+        }
+        self.last_returned = 0;
+
+        unsafe {
+            let items = self.items;
+            let mut cur = if self.restart {
+                self.restart = false;
+                let mut c = crate::com_invoke::dispatch_invoke_method(items, "GetFirst", &[])
+                    .unwrap_or(ptr::null_mut());
+                for _ in 0..self.kept {
+                    if c.is_null() {
+                        break;
+                    }
+                    release_dispatch(c);
+                    c = crate::com_invoke::dispatch_invoke_method(items, "GetNext", &[])
+                        .unwrap_or(ptr::null_mut());
+                }
+                c
+            } else {
+                crate::com_invoke::dispatch_invoke_method(items, "GetNext", &[])
+                    .unwrap_or(ptr::null_mut())
+            };
+
+            while !cur.is_null() {
+                batch.push(Box::new(MapiCleanupMessage {
+                    mail_item: cur,
+                    deleted_counter: Some(Arc::clone(&self.deleted_counter)),
+                }));
+                if batch.len() >= max {
+                    break;
+                }
+                cur = crate::com_invoke::dispatch_invoke_method(items, "GetNext", &[])
+                    .unwrap_or(ptr::null_mut());
+            }
+        }
+
+        self.last_returned = batch.len() as u32;
+        if batch.is_empty() {
+            self.finished = true;
+            self.release_items();
+        }
+        Ok(batch)
     }
 }
 
@@ -3292,7 +3626,10 @@ impl MapiCleanupProvider {
         for i in 1..=count {
             let item = get_items_item(items, i);
             if !item.is_null() {
-                messages.push(Box::new(MapiCleanupMessage { mail_item: item }));
+                messages.push(Box::new(MapiCleanupMessage {
+                    mail_item: item,
+                    deleted_counter: None,
+                }));
             }
         }
 
@@ -3302,5 +3639,52 @@ impl MapiCleanupProvider {
         if release_app { release_dispatch(app); }
 
         Ok(messages)
+    }
+}
+
+#[cfg(test)]
+mod cleanup_provider_tests {
+    use super::*;
+
+    #[test]
+    fn restrict_date_format_12_hour_clock() {
+        assert_eq!(format_restrict_date(2025, 7, 4, 0, 5), "07/04/2025 12:05 AM");
+        assert_eq!(format_restrict_date(2025, 7, 4, 9, 30), "07/04/2025 09:30 AM");
+        assert_eq!(format_restrict_date(2025, 12, 31, 12, 0), "12/31/2025 12:00 PM");
+        assert_eq!(format_restrict_date(2025, 12, 31, 23, 59), "12/31/2025 11:59 PM");
+    }
+
+    #[test]
+    fn restrict_date_format_additional_hours_and_padding() {
+        assert_eq!(format_restrict_date(2025, 1, 1, 11, 59), "01/01/2025 11:59 AM");
+        assert_eq!(format_restrict_date(2025, 1, 1, 12, 59), "01/01/2025 12:59 PM");
+        assert_eq!(format_restrict_date(2025, 1, 1, 13, 0), "01/01/2025 01:00 PM");
+        assert_eq!(format_restrict_date(2025, 1, 1, 0, 0), "01/01/2025 12:00 AM");
+        assert_eq!(format_restrict_date(999, 11, 22, 18, 5), "11/22/0999 06:05 PM");
+    }
+
+    #[test]
+    fn restrict_filter_text() {
+        assert_eq!(
+            build_restrict_filter(2024, 1, 2, 15, 7),
+            "[ReceivedTime] <= '01/02/2024 03:07 PM'"
+        );
+    }
+
+    #[test]
+    fn cleanup_message_drop_releases_once() {
+        let before = CLEANUP_RELEASE_COUNT.load(Ordering::SeqCst);
+        let msg = MapiCleanupMessage {
+            mail_item: 0x1000 as *mut c_void,
+            deleted_counter: None,
+        };
+        drop(msg);
+        let null_msg = MapiCleanupMessage {
+            mail_item: ptr::null_mut(),
+            deleted_counter: None,
+        };
+        drop(null_msg);
+        // Other tests do not create cleanup messages, so the delta is exact.
+        assert_eq!(CLEANUP_RELEASE_COUNT.load(Ordering::SeqCst) - before, 1);
     }
 }

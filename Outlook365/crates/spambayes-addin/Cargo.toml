@@ -19,6 +19,10 @@ path = "src/bin/spambayes_clues.rs"
 required-features = ["gui"]
 
 [[bin]]
+name = "spambayes_migrate"
+path = "src/bin/spambayes_migrate.rs"
+
+[[bin]]
 name = "mapi_test"
 path = "src/bin/mapi_test.rs"
 

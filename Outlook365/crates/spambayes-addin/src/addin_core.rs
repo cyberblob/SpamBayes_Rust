@@ -66,14 +66,8 @@ const BUTTON_POLL_TIMER_ID: usize = 0x5B02;
 /// Timer ID for deferred folder hook setup.
 const FOLDER_HOOK_TIMER_ID: usize = 0x5B03;
 
-/// Timer ID for folder-switch ribbon invalidation polling.
-const FOLDER_SWITCH_TIMER_ID: usize = 0x5B04;
 
-/// Timer ID for manager process exit detection and config reload.
-const MANAGER_WATCH_TIMER_ID: usize = 0x5B05;
 
-/// Timer ID for deferred update check (fires once after startup).
-const UPDATE_CHECK_TIMER_ID: usize = 0x5B06;
 
 /// Guard ensuring the deferred update check is scheduled at most once per
 /// process. `OnStartupComplete` can be invoked more than once by Outlook in
@@ -83,11 +77,69 @@ const UPDATE_CHECK_TIMER_ID: usize = 0x5B06;
 static UPDATE_CHECK_SCHEDULED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
-/// Timer ID for deferred spam auto-cleanup (recurring every 4 hours after startup).
-const CLEANUP_TIMER_ID: usize = 0x5B07;
 
-/// Timer ID for sync-completion timeout fallback (fires once, 60s after hook setup).
-const SYNC_TIMEOUT_TIMER_ID: usize = 0x5B08;
+
+/// Holds the real ID of a thread timer created with `SetTimer(NULL, ...)`.
+///
+/// With a NULL `HWND`, Windows ignores the `nIDEvent` argument and returns a
+/// NEW timer ID on every call, so `KillTimer(NULL, CONST_ID)` never kills
+/// anything and every re-arm adds another live timer. A slot remembers the ID
+/// Windows actually returned: `arm` replaces any existing timer (at most one
+/// live timer per slot) and `kill` stops it.
+pub(crate) struct TimerSlot(std::sync::atomic::AtomicUsize);
+
+impl TimerSlot {
+    pub(crate) const fn new() -> Self {
+        Self(std::sync::atomic::AtomicUsize::new(0))
+    }
+
+    /// Kill the current timer (if any) and start a new one.
+    pub(crate) unsafe fn arm(&self, ms: u32, proc_: windows::Win32::UI::WindowsAndMessaging::TIMERPROC) {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::SetTimer;
+        self.kill();
+        let id = SetTimer(HWND::default(), 0, ms, proc_);
+        self.0.store(id, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Kill the current timer (if any).
+    pub(crate) unsafe fn kill(&self) {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::KillTimer;
+        let id = self.0.swap(0, std::sync::atomic::Ordering::AcqRel);
+        if id != 0 {
+            KillTimer(HWND::default(), id).ok();
+        }
+    }
+
+    /// Kill the timer that just fired (`id_event`) and clear the slot if it
+    /// holds that timer. Use at the top of one-shot timer callbacks.
+    pub(crate) unsafe fn fired(&self, id_event: usize) {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::KillTimer;
+        KillTimer(HWND::default(), id_event).ok();
+        let _ = self.0.compare_exchange(
+            id_event,
+            0,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+        );
+    }
+}
+
+static CLEANUP_TIMER: TimerSlot = TimerSlot::new();
+pub(crate) static SYNC_TIMEOUT_TIMER: TimerSlot = TimerSlot::new();
+/// Quiet-period fallback: re-armed on every sync event or queued item while
+/// waiting for sync; fires when nothing has happened for `SYNC_QUIET_MS`.
+pub(crate) static SYNC_QUIET_TIMER: TimerSlot = TimerSlot::new();
+
+/// Hard upper limit on the startup sync wait.
+const SYNC_TIMEOUT_MS: u32 = 60_000;
+/// Treat sync as complete after this long with no sync events or new items.
+const SYNC_QUIET_MS: u32 = 10_000;
+static UPDATE_CHECK_TIMER: TimerSlot = TimerSlot::new();
+static MANAGER_WATCH_TIMER: TimerSlot = TimerSlot::new();
+static FOLDER_SWITCH_TIMER: TimerSlot = TimerSlot::new();
 
 /// Last known folder EntryID for change detection.
 /// SAFETY: Only accessed from the COM STA thread.
@@ -451,6 +503,9 @@ unsafe extern "system" fn manager_watch_timer_proc(
     }
     let addin = &mut *addin;
 
+    // Pick up batch-training requests from the Manager (see training_ipc).
+    addin.poll_training_request();
+
     let manager_exited = match &mut addin.gtk_runtime {
         Some(child) => {
             match child.try_wait() {
@@ -461,9 +516,9 @@ unsafe extern "system" fn manager_watch_timer_proc(
         }
         None => {
             // No manager process — kill this timer
-            use windows::Win32::UI::WindowsAndMessaging::KillTimer;
-            use windows::Win32::Foundation::HWND;
-            KillTimer(HWND::default(), MANAGER_WATCH_TIMER_ID).ok();
+
+
+            MANAGER_WATCH_TIMER.kill();
             return;
         }
     };
@@ -476,9 +531,9 @@ unsafe extern "system" fn manager_watch_timer_proc(
     addin.gtk_runtime = None;
 
     // Kill this timer since the manager is gone
-    use windows::Win32::UI::WindowsAndMessaging::KillTimer;
-    use windows::Win32::Foundation::HWND;
-    KillTimer(HWND::default(), MANAGER_WATCH_TIMER_ID).ok();
+
+
+    MANAGER_WATCH_TIMER.kill();
 
     // Reload configuration from disk
     addin.reload_config_from_disk();
@@ -498,9 +553,9 @@ unsafe extern "system" fn update_check_timer_proc(
     _dw_time: u32,
 ) {
     // Kill this timer immediately — it's a one-shot.
-    use windows::Win32::UI::WindowsAndMessaging::KillTimer;
-    use windows::Win32::Foundation::HWND;
-    KillTimer(HWND::default(), UPDATE_CHECK_TIMER_ID).ok();
+
+
+    UPDATE_CHECK_TIMER.fired(_id_event);
 
     let addin = GLOBAL_ADDIN_PTR;
     if addin.is_null() {
@@ -606,30 +661,399 @@ unsafe extern "system" fn update_check_timer_proc(
     });
 }
 
-/// Timer callback for deferred spam auto-cleanup (recurring every 4 hours).
+/// Delay between cleanup batches (ms). Lets the UI message pump run between batches.
+const CLEANUP_BATCH_REARM_MS: u32 = 50;
+
+/// Retry delay (ms) when cleanup is deferred because sync has not completed.
+const CLEANUP_SYNC_RETRY_MS: u32 = 5_000;
+
+/// Pure gating decision: defer a cleanup tick when it would start a new run
+/// (no active run) while the sync-wait condition is not yet satisfied.
+/// Ticks continuing an active run are never deferred.
+pub(crate) fn should_defer_cleanup(has_active_run: bool, sync_complete: bool) -> bool {
+    !has_active_run && !sync_complete
+}
+
+#[cfg(test)]
+mod cleanup_sync_gate_tests {
+    use super::should_defer_cleanup;
+
+    #[test]
+    fn defers_new_run_until_sync_complete() {
+        assert!(should_defer_cleanup(false, false));
+        assert!(!should_defer_cleanup(false, true));
+    }
+
+    #[test]
+    fn never_defers_active_run() {
+        assert!(!should_defer_cleanup(true, false));
+        assert!(!should_defer_cleanup(true, true));
+    }
+}
+
+/// Interval between cleanup runs (ms): 4 hours.
+const CLEANUP_INTERVAL_MS: u32 = 4 * 60 * 60 * 1000;
+
+/// True while a cleanup run is active (from first tick until Done, error, or cancel).
+pub(crate) static CLEANUP_RUNNING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Set once per run when an overlapping tick was logged; reset when the run ends.
+static CLEANUP_OVERLAP_LOGGED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Incremented by `cancel_cleanup` so an in-flight tick can detect cancellation.
+static CLEANUP_CANCEL_GEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// RAII guard for the cleanup running flag.
 ///
-/// Runs `cleanup_old_spam` on the configured spam folder to delete messages
-/// exceeding the retention period. Re-schedules itself for the next 4-hour
-/// interval after each successful run.
+/// Clears the flag on drop (completion, error, or cancel) unless `keep_running`
+/// was called, which is used when more batches remain.
+pub(crate) struct CleanupRunGuard<'a> {
+    flag: &'a std::sync::atomic::AtomicBool,
+    armed: bool,
+}
+
+impl<'a> CleanupRunGuard<'a> {
+    /// Set the flag with `compare_exchange(false, true)`. Returns `None` if a run is active.
+    pub(crate) fn try_acquire(flag: &'a std::sync::atomic::AtomicBool) -> Option<Self> {
+        use std::sync::atomic::Ordering;
+        flag.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| Self { flag, armed: true })
+    }
+
+    /// Take over a flag that is already set by this run's previous tick.
+    pub(crate) fn adopt(flag: &'a std::sync::atomic::AtomicBool) -> Self {
+        Self { flag, armed: true }
+    }
+
+    /// Leave the flag set when the guard drops (more batches remain).
+    pub(crate) fn keep_running(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for CleanupRunGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.flag.store(false, std::sync::atomic::Ordering::Release);
+            CLEANUP_OVERLAP_LOGGED.store(false, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+/// State of an in-progress cleanup run, kept between batch ticks.
+struct CleanupRun {
+    provider: crate::folder_sink::MapiCleanupProvider,
+    session: crate::filter::CleanupSession,
+}
+
+thread_local! {
+    /// Active cleanup run. SAFETY: only touched on the COM STA thread.
+    static CLEANUP_RUN: std::cell::RefCell<Option<CleanupRun>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Cancel any cleanup run: kill the timer, drop the session, clear the flag.
+fn cancel_cleanup() {
+
+
+    use std::sync::atomic::Ordering;
+    CLEANUP_CANCEL_GEN.fetch_add(1, Ordering::AcqRel);
+    unsafe {
+        CLEANUP_TIMER.kill();
+    }
+    CLEANUP_RUN.with(|r| {
+        r.borrow_mut().take();
+    });
+    // Stop a background cleanup worker (sets cancel, bounded join). If it does
+    // not stop in time it still owns the running flag and clears it itself.
+    let worker_stopped = crate::cleanup_worker::stop_cleanup_worker(
+        crate::cleanup_worker::WORKER_JOIN_TIMEOUT,
+    );
+    if worker_stopped {
+        CLEANUP_RUNNING.store(false, Ordering::Release);
+        CLEANUP_OVERLAP_LOGGED.store(false, Ordering::Relaxed);
+    }
+}
+
+/// Which implementation performs spam auto-cleanup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(crate) enum CleanupBackend {
+    /// Phase 2: background Extended MAPI worker thread.
+    Worker,
+    /// Phase 1: batched Object Model cleanup on the UI thread.
+    ObjectModel,
+}
+
+/// Selected cleanup backend. Stays `ObjectModel` until Phase 2 is verified.
+pub(crate) const CLEANUP_BACKEND: CleanupBackend = CleanupBackend::ObjectModel;
+
+/// Set when the worker could not initialise; later runs use the Phase 1 path.
+static CLEANUP_WORKER_FALLBACK: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Pure decision: should a new run use the background worker?
+pub(crate) fn should_use_worker(
+    backend: CleanupBackend,
+    worker_failed_before: bool,
+    has_spam_folder: bool,
+) -> bool {
+    backend == CleanupBackend::Worker && !worker_failed_before && has_spam_folder
+}
+
+/// What the UI thread does when the worker reports it has ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WorkerDoneAction {
+    /// Worker could not start: run the Phase 1 path shortly.
+    FallBack,
+    /// Run ended: schedule the next run in 4 hours.
+    Rearm,
+    /// Run was cancelled: schedule nothing.
+    Nothing,
+}
+
+pub(crate) fn worker_done_action(status: crate::cleanup_worker::WorkerStatus) -> WorkerDoneAction {
+    use crate::cleanup_worker::WorkerStatus as S;
+    match status {
+        S::InitFailed => WorkerDoneAction::FallBack,
+        S::Completed | S::RunFailed => WorkerDoneAction::Rearm,
+        S::Cancelled => WorkerDoneAction::Nothing,
+    }
+}
+
+/// Delay (ms) before the Phase 1 fallback run after a worker init failure.
+/// Gives the worker thread time to release `CLEANUP_RUNNING`.
+const CLEANUP_FALLBACK_DELAY_MS: u32 = 1_000;
+
+/// Message-only window that receives the worker's completion message.
+static CLEANUP_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+const CLEANUP_WND_CLASS: &str = "SpamBayesCleanupMsgWnd";
+
+/// Create (once) the message-only window on the UI thread. Returns 0 on failure.
+fn ensure_cleanup_window() -> isize {
+    use windows::core::PCWSTR;
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, RegisterClassW, HWND_MESSAGE, WINDOW_EX_STYLE, WINDOW_STYLE, WNDCLASSW,
+    };
+    use std::sync::atomic::Ordering;
+
+    let existing = CLEANUP_HWND.load(Ordering::Acquire);
+    if existing != 0 {
+        return existing;
+    }
+    unsafe {
+        let Ok(hinstance) = GetModuleHandleW(None) else {
+            return 0;
+        };
+        let class: Vec<u16> = CLEANUP_WND_CLASS.encode_utf16().chain(std::iter::once(0)).collect();
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(cleanup_msg_proc),
+            hInstance: hinstance.into(),
+            lpszClassName: PCWSTR(class.as_ptr()),
+            ..Default::default()
+        };
+        // Returns 0 if the class already exists; that is fine.
+        let _ = RegisterClassW(&wc);
+        let Ok(hwnd) = CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            PCWSTR(class.as_ptr()),
+            PCWSTR::null(),
+            WINDOW_STYLE(0),
+            0,
+            0,
+            0,
+            0,
+            HWND_MESSAGE,
+            None,
+            hinstance,
+            None,
+        ) else {
+            return 0;
+        };
+        let raw = hwnd.0 as isize;
+        CLEANUP_HWND.store(raw, Ordering::Release);
+        raw
+    }
+}
+
+/// Destroy the message window (add-in disconnect).
+fn destroy_cleanup_window() {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
+    let raw = CLEANUP_HWND.swap(0, std::sync::atomic::Ordering::AcqRel);
+    if raw != 0 {
+        unsafe {
+            let _ = DestroyWindow(HWND(raw as *mut c_void));
+        }
+    }
+}
+
+/// Window procedure: handles the worker's completion message on the UI thread.
+unsafe extern "system" fn cleanup_msg_proc(
+    hwnd: windows::Win32::Foundation::HWND,
+    msg: u32,
+    wparam: windows::Win32::Foundation::WPARAM,
+    lparam: windows::Win32::Foundation::LPARAM,
+) -> windows::Win32::Foundation::LRESULT {
+    use windows::Win32::Foundation::LRESULT;
+    if msg == crate::cleanup_worker::WM_CLEANUP_WORKER_DONE {
+        handle_worker_done(
+            wparam.0 as u32,
+            crate::cleanup_worker::WorkerStatus::from_lparam(lparam.0),
+        );
+        return LRESULT(0);
+    }
+    windows::Win32::UI::WindowsAndMessaging::DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+/// UI-thread handler: update statistics and re-arm or fall back.
+unsafe fn handle_worker_done(deleted: u32, status: crate::cleanup_worker::WorkerStatus) {
+
+
+
+    let addin = GLOBAL_ADDIN_PTR;
+    if addin.is_null() {
+        return;
+    }
+    let addin = &*addin;
+    addin.log_info(&format!(
+        "cleanup worker finished: status={status:?}, deleted={deleted}"
+    ));
+    if let Some(stats) = &addin.statistics {
+        stats.on_cleanup(deleted);
+    }
+    match worker_done_action(status) {
+        WorkerDoneAction::FallBack => {
+            CLEANUP_WORKER_FALLBACK.store(true, std::sync::atomic::Ordering::Relaxed);
+            addin.log_error("cleanup worker could not initialise; falling back to Object Model cleanup");
+            CLEANUP_TIMER.arm(CLEANUP_FALLBACK_DELAY_MS, Some(cleanup_timer_proc));
+        }
+        WorkerDoneAction::Rearm => {
+            CLEANUP_TIMER.arm(CLEANUP_INTERVAL_MS, Some(cleanup_timer_proc));
+            addin.log_info("cleanup_timer_proc: re-scheduled for next run in 4 hours");
+        }
+        WorkerDoneAction::Nothing => {}
+    }
+}
+
+/// Try to start the background worker. Returns `false` when it cannot be
+/// started (no window, no spam folder, spawn failure, or run already active).
+fn try_start_cleanup_worker(addin: &AddinCore, config: &AppConfig) -> bool {
+    let Some(folder_id) = config.filter.spam_folder_id.clone() else {
+        return false;
+    };
+    let hwnd = ensure_cleanup_window();
+    if hwnd == 0 {
+        addin.log_error("cleanup_timer_proc: cannot create worker message window");
+        return false;
+    }
+    let started = crate::cleanup_worker::start_cleanup_worker(crate::cleanup_worker::WorkerParams {
+        folder_id,
+        days: config.filter.spam_auto_cleanup_days,
+        logger: addin.logger.clone(),
+        notify_hwnd: hwnd,
+    });
+    if started {
+        addin.log_info("cleanup_timer_proc: background worker started");
+    }
+    started
+}
+
+#[cfg(test)]
+mod cleanup_backend_tests {
+    use super::*;
+    use crate::cleanup_worker::WorkerStatus;
+
+    #[test]
+    fn default_backend_is_object_model() {
+        assert_eq!(CLEANUP_BACKEND, CleanupBackend::ObjectModel);
+    }
+
+    #[test]
+    fn worker_selected_only_when_available() {
+        assert!(should_use_worker(CleanupBackend::Worker, false, true));
+        assert!(!should_use_worker(CleanupBackend::Worker, true, true));
+        assert!(!should_use_worker(CleanupBackend::Worker, false, false));
+        assert!(!should_use_worker(CleanupBackend::ObjectModel, false, true));
+    }
+
+    #[test]
+    fn done_actions() {
+        assert_eq!(worker_done_action(WorkerStatus::InitFailed), WorkerDoneAction::FallBack);
+        assert_eq!(worker_done_action(WorkerStatus::Completed), WorkerDoneAction::Rearm);
+        assert_eq!(worker_done_action(WorkerStatus::RunFailed), WorkerDoneAction::Rearm);
+        assert_eq!(worker_done_action(WorkerStatus::Cancelled), WorkerDoneAction::Nothing);
+    }
+}
+
+/// Timer callback for deferred spam auto-cleanup.
 ///
-/// **Validates: Requirement 18.1, 2.4**
+/// Each tick runs one bounded batch (`CLEANUP_BATCH_SIZE`) of
+/// `FilterEngine::cleanup_batch` on the UI thread. While more batches remain it
+/// re-arms a short timer so the message pump runs in between; when the run
+/// finishes (or fails) it re-arms the 4-hour timer. `CLEANUP_RUNNING` prevents
+/// overlapping runs.
+///
+/// **Validates: Requirement 18.1, 2.1, 2.6, 3.4, 3.6**
 unsafe extern "system" fn cleanup_timer_proc(
     _hwnd: windows::Win32::Foundation::HWND,
     _msg: u32,
     _id_event: usize,
     _dw_time: u32,
 ) {
-    use windows::Win32::UI::WindowsAndMessaging::{KillTimer, SetTimer};
-    use windows::Win32::Foundation::HWND;
+
+
+    use std::sync::atomic::Ordering;
     use std::time::{SystemTime, UNIX_EPOCH};
+    use crate::filter::BatchOutcome;
 
-    // Kill current timer — will re-schedule at end.
-    KillTimer(HWND::default(), CLEANUP_TIMER_ID).ok();
+    // Stop the timer that just fired. Each path below re-arms exactly one
+    // timer when another tick is needed (TimerSlot::arm replaces, never adds).
+    CLEANUP_TIMER.fired(_id_event);
 
-    // Track last run time for the config-reload guard
+    // Sync gate: a NEW run must not start before the "Wait for sync before
+    // filtering" condition is satisfied. Re-arm a short delay without taking
+    // CLEANUP_RUNNING or creating a run. (SYNC_COMPLETE is only reset to false
+    // when timer_wait_for_sync is enabled, and a 60 s timeout forces it true.)
+    let has_active_run = CLEANUP_RUN.with(|r| r.borrow().is_some());
+    if should_defer_cleanup(has_active_run, crate::sync_sink::is_sync_complete()) {
+        CLEANUP_TIMER.arm(CLEANUP_SYNC_RETRY_MS, Some(cleanup_timer_proc));
+        let addin = GLOBAL_ADDIN_PTR;
+        if !addin.is_null() {
+            (*addin).log_info("cleanup_timer_proc: waiting for sync to complete, deferring cleanup");
+        }
+        return;
+    }
+
+    // A stored run means this tick continues our own previous batch; otherwise
+    // this is a new run and the flag must be free.
+    let existing = CLEANUP_RUN.with(|r| r.borrow_mut().take());
+    let mut guard = if existing.is_some() {
+        CleanupRunGuard::adopt(&CLEANUP_RUNNING)
+    } else if let Some(g) = CleanupRunGuard::try_acquire(&CLEANUP_RUNNING) {
+        g
+    } else {
+        let addin = GLOBAL_ADDIN_PTR;
+        if !addin.is_null()
+            && !CLEANUP_OVERLAP_LOGGED.swap(true, Ordering::Relaxed)
+        {
+            (*addin).log_info("cleanup_timer_proc: previous run still active, skipping tick");
+        }
+        // Keep the schedule alive; a worker completion re-arms (replaces) it.
+        CLEANUP_TIMER.arm(CLEANUP_INTERVAL_MS, Some(cleanup_timer_proc));
+        return;
+    };
+
+    // Kill current timer — re-armed below as needed.
+    CLEANUP_TIMER.kill();
+
     CLEANUP_LAST_RUN.store(
         SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64),
-        std::sync::atomic::Ordering::Relaxed,
+        Ordering::Relaxed,
     );
 
     let addin = GLOBAL_ADDIN_PTR;
@@ -638,7 +1062,10 @@ unsafe extern "system" fn cleanup_timer_proc(
     }
     let addin = &mut *addin;
 
-    addin.log_info("cleanup_timer_proc: FIRED");
+    let is_new_run = existing.is_none();
+    if is_new_run {
+        addin.log_info("cleanup_timer_proc: FIRED");
+    }
 
     let config = match &addin.config {
         Some(c) => c.clone(),
@@ -658,39 +1085,90 @@ unsafe extern "system" fn cleanup_timer_proc(
         return;
     }
 
-    let spam_folder_configured = config.filter.spam_folder_id.is_some();
-    addin.log_info(&format!(
-        "cleanup_timer_proc: running (retention={} days, spam_folder_configured={})",
-        config.filter.spam_auto_cleanup_days, spam_folder_configured
-    ));
+    let Some(filter_engine) = &addin.filter_engine else {
+        addin.log_error("cleanup_timer_proc: no filter engine available, aborting");
+        return;
+    };
 
-    // Build a MAPI-based CleanupProvider and invoke the filter engine's cleanup.
-    let filter_engine = match &addin.filter_engine {
-        Some(fe) => fe,
+    // Phase 2: hand a new run to the background worker when selected. The
+    // worker claims CLEANUP_RUNNING itself, so release our claim first. If it
+    // cannot start, re-claim and continue with the Phase 1 batched path.
+    if is_new_run
+        && should_use_worker(
+            CLEANUP_BACKEND,
+            CLEANUP_WORKER_FALLBACK.load(Ordering::Relaxed),
+            config.filter.spam_folder_id.is_some(),
+        )
+    {
+        drop(guard);
+        if try_start_cleanup_worker(addin, &config) {
+            return; // the UI-thread message handler re-arms the timer
+        }
+        addin.log_info("cleanup_timer_proc: worker unavailable, using Object Model path");
+        guard = match CleanupRunGuard::try_acquire(&CLEANUP_RUNNING) {
+            Some(g) => g,
+            None => return,
+        };
+    }
+
+    let mut run = match existing {
+        Some(run) => run,
         None => {
-            addin.log_error("cleanup_timer_proc: no filter engine available, aborting");
-            return;
+            addin.log_info(&format!(
+                "cleanup_timer_proc: running (retention={} days, spam_folder_configured={})",
+                config.filter.spam_auto_cleanup_days,
+                config.filter.spam_folder_id.is_some()
+            ));
+            CleanupRun {
+                provider: crate::folder_sink::MapiCleanupProvider::new(addin.application),
+                session: crate::filter::CleanupSession::new(),
+            }
         }
     };
 
-    let mut provider = crate::folder_sink::MapiCleanupProvider::new(addin.application);
-    match filter_engine.cleanup_old_spam(&mut provider) {
-        Ok(result) => {
+    let cancel_gen = CLEANUP_CANCEL_GEN.load(Ordering::Acquire);
+    let outcome = filter_engine.cleanup_batch(
+        &mut run.provider,
+        &mut run.session,
+        crate::folder_sink::CLEANUP_BATCH_SIZE,
+    );
+
+    // Cancelled while the batch ran (re-entrant cancel): drop everything, no re-arm.
+    if CLEANUP_CANCEL_GEN.load(Ordering::Acquire) != cancel_gen {
+        return;
+    }
+
+    match outcome {
+        Ok(BatchOutcome::More) => {
+            CLEANUP_RUN.with(|r| *r.borrow_mut() = Some(run));
+            guard.keep_running();
+            CLEANUP_TIMER.arm(CLEANUP_BATCH_REARM_MS, Some(cleanup_timer_proc));
+            return;
+        }
+        Ok(BatchOutcome::Done) => {
+            let result = run.session.result();
             addin.log_info(&format!(
                 "cleanup_timer_proc: COMPLETE — deleted={}, skipped={}, errors={}",
                 result.deleted_count, result.skipped_count, result.error_count
             ));
+            if let Some(stats) = &addin.statistics {
+                stats.on_cleanup(result.deleted_count);
+            }
         }
         Err(e) => {
             addin.log_error(&format!("cleanup_timer_proc: cleanup FAILED: {:?}", e));
+            if let Some(stats) = &addin.statistics {
+                stats.on_cleanup(run.session.deleted);
+            }
         }
     }
 
-    // Re-schedule for next run in 4 hours (14_400_000 ms)
-    SetTimer(HWND::default(), CLEANUP_TIMER_ID, 4 * 60 * 60 * 1000, Some(cleanup_timer_proc));
+    // Release the session (and its Items pointer) and clear the flag, then re-arm.
+    drop(run);
+    drop(guard);
+    CLEANUP_TIMER.arm(CLEANUP_INTERVAL_MS, Some(cleanup_timer_proc));
     addin.log_info("cleanup_timer_proc: re-scheduled for next run in 4 hours");
 }
-
 /// Timer callback for the sync-completion timeout fallback.
 ///
 /// If `SyncEnd` hasn't fired within 60 seconds of hook setup, this timer
@@ -702,11 +1180,11 @@ unsafe extern "system" fn sync_timeout_timer_proc(
     _id_event: usize,
     _dw_time: u32,
 ) {
-    use windows::Win32::UI::WindowsAndMessaging::KillTimer;
-    use windows::Win32::Foundation::HWND;
+
+
 
     // Kill this timer immediately — it's a one-shot.
-    KillTimer(HWND::default(), SYNC_TIMEOUT_TIMER_ID).ok();
+    SYNC_TIMEOUT_TIMER.fired(_id_event);
 
     // If sync already completed (SyncEnd fired before timeout), nothing to do.
     if crate::sync_sink::is_sync_complete() {
@@ -722,6 +1200,48 @@ unsafe extern "system" fn sync_timeout_timer_proc(
     }
 
     // Force sync complete and drain the queue.
+    SYNC_QUIET_TIMER.kill();
+    crate::sync_sink::force_sync_complete();
+    crate::folder_sink::drain_sync_queue();
+}
+
+/// Record sync activity (a SyncObject event or a message queued while
+/// waiting). Restarts the quiet-period timer if sync is still pending.
+pub(crate) fn note_sync_activity() {
+    if !crate::sync_sink::is_sync_complete() {
+        unsafe {
+            SYNC_QUIET_TIMER.arm(SYNC_QUIET_MS, Some(sync_quiet_timer_proc));
+        }
+    }
+}
+
+/// Timer callback for the quiet-period fallback.
+///
+/// Fires when no sync events and no new items have arrived for
+/// `SYNC_QUIET_MS` while waiting for `SyncEnd`. Forces sync complete and
+/// drains the queue. One-shot.
+unsafe extern "system" fn sync_quiet_timer_proc(
+    _hwnd: windows::Win32::Foundation::HWND,
+    _msg: u32,
+    id_event: usize,
+    _dw_time: u32,
+) {
+    SYNC_QUIET_TIMER.fired(id_event);
+
+    if crate::sync_sink::is_sync_complete() {
+        return;
+    }
+
+    let addin = GLOBAL_ADDIN_PTR;
+    if !addin.is_null() {
+        let addin = &*addin;
+        addin.log_info(&format!(
+            "sync_quiet_timer_proc: no sync activity or new items for {}s, treating sync as complete",
+            SYNC_QUIET_MS / 1000
+        ));
+    }
+
+    SYNC_TIMEOUT_TIMER.kill();
     crate::sync_sink::force_sync_complete();
     crate::folder_sink::drain_sync_queue();
 }
@@ -1566,6 +2086,10 @@ impl AddinCore {
         self.log_verbose("OnDisconnection: saving dirty classifier data");
         self.save_dirty_data();
 
+        // Stop any in-progress spam cleanup run (kills timer, drops session).
+        cancel_cleanup();
+        destroy_cleanup_window();
+
         // Persist statistics to disk before releasing components.
         if let Some(stats) = &self.statistics {
             self.log_verbose("OnDisconnection: persisting statistics");
@@ -1587,11 +2111,10 @@ impl AddinCore {
             self.log_verbose("OnDisconnection: disconnecting sync hook");
             hook.disconnect();
         }
-        // Kill the sync timeout timer if still pending.
+        // Kill the sync fallback timers if still pending.
         unsafe {
-            use windows::Win32::UI::WindowsAndMessaging::KillTimer;
-            use windows::Win32::Foundation::HWND;
-            KillTimer(HWND::default(), SYNC_TIMEOUT_TIMER_ID).ok();
+            SYNC_TIMEOUT_TIMER.kill();
+            SYNC_QUIET_TIMER.kill();
         }
         for hook in &mut self.folder_hooks {
             hook.disconnect();
@@ -1686,7 +2209,9 @@ impl AddinCore {
                 let dll_dir = Self::get_dll_directory();
                 let manager_path = dll_dir.join("spambayes_manager.exe");
                 if manager_path.is_file() {
+                    let tree_args = self.manager_launch_args();
                     match std::process::Command::new(&manager_path)
+                        .args(&tree_args)
                         .current_dir(&dll_dir)
                         .spawn()
                     {
@@ -1695,9 +2220,9 @@ impl AddinCore {
                             self.gtk_runtime = Some(child);
                             // Start timer to detect manager exit and reload config
                             unsafe {
-                                use windows::Win32::UI::WindowsAndMessaging::SetTimer;
-                                use windows::Win32::Foundation::HWND;
-                                SetTimer(HWND::default(), MANAGER_WATCH_TIMER_ID, 1000, Some(manager_watch_timer_proc));
+
+
+                                MANAGER_WATCH_TIMER.arm(1000, Some(manager_watch_timer_proc));
                             }
                         }
                         Err(e) => {
@@ -1728,7 +2253,7 @@ impl AddinCore {
             SetTimer(HWND::default(), FOLDER_HOOK_TIMER_ID, 2500, Some(folder_hook_timer_proc));
             // Start folder-switch polling timer for dynamic ribbon button visibility.
             // Fires every 500ms to detect folder navigation and invalidate the ribbon.
-            SetTimer(HWND::default(), FOLDER_SWITCH_TIMER_ID, 500, Some(folder_switch_timer_proc));
+            FOLDER_SWITCH_TIMER.arm(500, Some(folder_switch_timer_proc));
         }
 
         let _ = std::fs::OpenOptions::new()
@@ -1750,9 +2275,9 @@ impl AddinCore {
                 .is_ok()
             {
                 unsafe {
-                    use windows::Win32::UI::WindowsAndMessaging::SetTimer;
-                    use windows::Win32::Foundation::HWND;
-                    SetTimer(HWND::default(), UPDATE_CHECK_TIMER_ID, 10_000, Some(update_check_timer_proc));
+
+
+                    UPDATE_CHECK_TIMER.arm(10_000, Some(update_check_timer_proc));
                 }
                 self.log_verbose("OnStartupComplete: Update check timer scheduled (10s delay)");
             } else {
@@ -1766,9 +2291,9 @@ impl AddinCore {
         if self.config.as_ref().map_or(false, |c| c.filter.enabled && c.filter.spam_auto_cleanup_enabled) {
             let days = self.config.as_ref().map_or(30, |c| c.filter.spam_auto_cleanup_days);
             unsafe {
-                use windows::Win32::UI::WindowsAndMessaging::SetTimer;
-                use windows::Win32::Foundation::HWND;
-                SetTimer(HWND::default(), CLEANUP_TIMER_ID, 15_000, Some(cleanup_timer_proc));
+
+
+                CLEANUP_TIMER.arm(15_000, Some(cleanup_timer_proc));
             }
             self.log_info(&format!(
                 "OnStartupComplete: Spam auto-cleanup timer scheduled (15s delay, retention={} days)",
@@ -1800,10 +2325,11 @@ impl AddinCore {
 
         // Kill the folder-switch polling timer.
         unsafe {
-            use windows::Win32::UI::WindowsAndMessaging::KillTimer;
-            use windows::Win32::Foundation::HWND;
-            KillTimer(HWND::default(), FOLDER_SWITCH_TIMER_ID).ok();
-            KillTimer(HWND::default(), UPDATE_CHECK_TIMER_ID).ok();
+
+
+            FOLDER_SWITCH_TIMER.kill();
+            UPDATE_CHECK_TIMER.kill();
+            cancel_cleanup();
             // Release the IRibbonUI reference
             if !GLOBAL_RIBBON_UI.is_null() {
                 Self::release_dispatch(GLOBAL_RIBBON_UI);
@@ -1965,7 +2491,9 @@ impl AddinCore {
                 let manager_path = dll_dir.join("spambayes_manager.exe");
 
                 if manager_path.is_file() {
+                    let tree_args = addin.manager_launch_args();
                     match std::process::Command::new(&manager_path)
+                        .args(&tree_args)
                         .current_dir(&dll_dir)
                         .spawn()
                     {
@@ -1980,9 +2508,9 @@ impl AddinCore {
                             }
                             addin.gtk_runtime = Some(child);
                             // Start timer to detect manager exit and reload config
-                            use windows::Win32::UI::WindowsAndMessaging::SetTimer;
-                            use windows::Win32::Foundation::HWND;
-                            SetTimer(HWND::default(), MANAGER_WATCH_TIMER_ID, 1000, Some(manager_watch_timer_proc));
+
+
+                            MANAGER_WATCH_TIMER.arm(1000, Some(manager_watch_timer_proc));
                         }
                         Err(e) => {
                             log::error!("Failed to launch manager: {e}");
@@ -3601,9 +4129,9 @@ impl AddinCore {
                 .map_or(0, |d| d.as_secs() as i64);
             if now - last_run > 3600 {
                 unsafe {
-                    use windows::Win32::UI::WindowsAndMessaging::SetTimer;
-                    use windows::Win32::Foundation::HWND;
-                    SetTimer(HWND::default(), CLEANUP_TIMER_ID, 5_000, Some(cleanup_timer_proc));
+
+
+                    CLEANUP_TIMER.arm(5_000, Some(cleanup_timer_proc));
                 }
                 self.log_info(&format!(
                     "reload_config_from_disk: scheduling cleanup timer (retention={} days)",
@@ -3612,6 +4140,9 @@ impl AddinCore {
             } else {
                 self.log_info("reload_config_from_disk: cleanup skipped (ran recently)");
             }
+        } else {
+            // Cleanup (or filtering) disabled: cancel any run and pending timer.
+            cancel_cleanup();
         }
 
         self.log_info(&format!(
@@ -3929,11 +4460,12 @@ impl AddinCore {
                 Some(hook) => {
                     self.sync_hook = Some(hook);
                     self.log_info("setup_folder_hooks: SyncEnd hook established, filtering deferred until sync completes");
-                    // Start the timeout fallback timer (60 seconds).
+                    // Fallbacks in case SyncEnd never arrives: a quiet-period
+                    // timer (restarted by any sync activity or queued item)
+                    // and a hard 60-second upper limit.
                     unsafe {
-                        use windows::Win32::UI::WindowsAndMessaging::SetTimer;
-                        use windows::Win32::Foundation::HWND;
-                        SetTimer(HWND::default(), SYNC_TIMEOUT_TIMER_ID, 60_000, Some(sync_timeout_timer_proc));
+                        SYNC_TIMEOUT_TIMER.arm(SYNC_TIMEOUT_MS, Some(sync_timeout_timer_proc));
+                        SYNC_QUIET_TIMER.arm(SYNC_QUIET_MS, Some(sync_quiet_timer_proc));
                     }
                 }
                 None => {
@@ -4062,6 +4594,80 @@ impl AddinCore {
         }
     }
 
+    /// Export the folder tree from this process's MAPI session and return the
+    /// Manager command-line arguments that point at it.
+    ///
+    /// The Manager is a 64-bit exe; with 32-bit Outlook it cannot log on to
+    /// MAPI itself, so it relies on this file. Returns no arguments if the
+    /// export fails, in which case the Manager falls back to its own MAPI load.
+    fn manager_folder_tree_args(&mut self) -> Vec<std::ffi::OsString> {
+        use crate::folder_tree_export::{export_folder_tree, FOLDER_TREE_ARG, FOLDER_TREE_FILE};
+        let path = Self::get_data_directory().join(FOLDER_TREE_FILE);
+        // Remove any stale export so the Manager never shows an old tree.
+        let _ = std::fs::remove_file(&path);
+        let Some(session) = self.mapi_session.as_mut() else {
+            self.log_error("Manager launch: no MAPI session, folder tree not exported");
+            return Vec::new();
+        };
+        match export_folder_tree(session, &path) {
+            Ok((stores, folders)) => {
+                self.log_info(&format!(
+                    "Manager launch: exported folder tree ({stores} store(s), {folders} folder(s)) to {}",
+                    path.display()
+                ));
+                vec![FOLDER_TREE_ARG.into(), path.into_os_string()]
+            }
+            Err(e) => {
+                self.log_error(&format!("Manager launch: folder tree export failed: {e}"));
+                Vec::new()
+            }
+        }
+    }
+
+    /// Command-line arguments for launching the Manager from the add-in:
+    /// the exported folder tree (if available) and the flag that routes
+    /// batch training through this add-in (see `training_ipc`).
+    fn manager_launch_args(&mut self) -> Vec<std::ffi::OsString> {
+        let mut args = self.manager_folder_tree_args();
+        args.push(crate::training_ipc::TRAIN_VIA_ADDIN_ARG.into());
+        args
+    }
+
+    /// Start a training job if the Manager has written a request.
+    ///
+    /// Called from the manager-watch timer on the STA thread; the training
+    /// itself runs on a background thread with its own MAPI session, sharing
+    /// this add-in's live classifier and storage.
+    fn poll_training_request(&mut self) {
+        let data_dir = Self::get_data_directory();
+        let Some(req) = crate::training_ipc::take_request(&data_dir) else {
+            return;
+        };
+        let (Some(classifier), Some(storage), Some(logger)) =
+            (self.classifier.clone(), self.storage.clone(), self.logger.clone())
+        else {
+            self.log_error("poll_training_request: classifier/storage/logger not initialized");
+            crate::training_ipc::write_error(
+                &data_dir,
+                &req.id,
+                "The SpamBayes add-in is not fully initialized in Outlook.",
+            );
+            return;
+        };
+        let message_db: Arc<Mutex<Box<dyn spambayes_storage::MessageDatabase>>> =
+            Arc::new(Mutex::new(Box::new(spambayes_storage::MmapMessageDb::new(
+                data_dir.join("spambayes_msg.db"),
+            ))));
+        let bridge = crate::training_bridge::TrainingExecutorBridge::new(
+            classifier,
+            storage,
+            message_db,
+            Arc::clone(&logger),
+            self.statistics.clone(),
+        );
+        crate::training_ipc::start_job(data_dir, req, bridge, logger);
+    }
+
     /// Get the directory containing this DLL.
     ///
     /// Used to locate `spambayes_manager.exe` which is installed alongside the DLL.
@@ -4152,6 +4758,83 @@ mod tests {
     use spambayes_core::classifier::Classifier;
     use spambayes_core::tokenizer::Tokenizer;
     use spambayes_core::ClassifierConfig;
+
+    // ─── Cleanup overlap guard (task 3.4) ────────────────────────────────
+
+    mod cleanup_guard_tests {
+        use super::super::CleanupRunGuard;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        #[test]
+        fn second_acquire_fails_while_run_is_active() {
+            let flag = AtomicBool::new(false);
+            let first = CleanupRunGuard::try_acquire(&flag);
+            assert!(first.is_some());
+            assert!(flag.load(Ordering::SeqCst));
+            assert!(CleanupRunGuard::try_acquire(&flag).is_none());
+            // A rejected tick must not clear the active run's flag.
+            assert!(flag.load(Ordering::SeqCst));
+        }
+
+        #[test]
+        fn flag_cleared_on_success() {
+            let flag = AtomicBool::new(false);
+            {
+                let _g = CleanupRunGuard::try_acquire(&flag).unwrap();
+            }
+            assert!(!flag.load(Ordering::SeqCst));
+            assert!(CleanupRunGuard::try_acquire(&flag).is_some());
+        }
+
+        #[test]
+        fn flag_cleared_on_error_path() {
+            let flag = AtomicBool::new(false);
+            fn failing_run(flag: &AtomicBool) -> Result<(), &'static str> {
+                let _g = CleanupRunGuard::try_acquire(flag).ok_or("overlap")?;
+                Err("provider failed")
+            }
+            assert_eq!(failing_run(&flag), Err("provider failed"));
+            assert!(!flag.load(Ordering::SeqCst));
+        }
+
+        #[test]
+        fn flag_cleared_on_cancel_by_unwinding() {
+            let flag = AtomicBool::new(false);
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _g = CleanupRunGuard::try_acquire(&flag).unwrap();
+                panic!("cancelled mid-run");
+            }));
+            assert!(r.is_err());
+            assert!(!flag.load(Ordering::SeqCst));
+        }
+
+        #[test]
+        fn keep_running_leaves_flag_set_until_adopted_guard_drops() {
+            let flag = AtomicBool::new(false);
+            {
+                let mut g = CleanupRunGuard::try_acquire(&flag).unwrap();
+                g.keep_running(); // more batches remain
+            }
+            assert!(flag.load(Ordering::SeqCst), "flag stays set between batch ticks");
+            assert!(CleanupRunGuard::try_acquire(&flag).is_none());
+
+            // Next tick adopts the flag and finishes the run (Done, error or cancel).
+            {
+                let _g = CleanupRunGuard::adopt(&flag);
+            }
+            assert!(!flag.load(Ordering::SeqCst));
+        }
+
+        #[test]
+        fn adopted_guard_that_keeps_running_does_not_clear_flag() {
+            let flag = AtomicBool::new(true);
+            {
+                let mut g = CleanupRunGuard::adopt(&flag);
+                g.keep_running();
+            }
+            assert!(flag.load(Ordering::SeqCst));
+        }
+    }
 
     // ─── format_score_pct ────────────────────────────────────────────────
 

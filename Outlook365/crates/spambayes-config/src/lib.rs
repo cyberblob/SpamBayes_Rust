@@ -65,7 +65,10 @@ pub use options::{
     FilterNowConfig, GeneralConfig, MessageReadState, NotificationConfig, TrainingConfig,
     UpdateCheckInterval,
 };
-pub use migration::{detect_python_config, migrate_python_config, rust_config_exists, try_migrate};
+pub use migration::{
+    detect_python_config, detect_python_config_in, migrate_python_config, rust_config_exists,
+    try_migrate,
+};
 pub use profile::sanitize_profile_name;
 pub use profile::resolve_data_directory;
 pub use config_chain::ConfigChain;

@@ -30,6 +30,8 @@ pub struct SessionStats {
     pub false_negatives: u32,
     /// Spam/unsure messages the user reclassified as ham (false positives).
     pub false_positives: u32,
+    /// Spam messages deleted by auto-cleanup this session.
+    pub spam_cleaned_up: u32,
 }
 
 // ─── Lifetime Statistics ─────────────────────────────────────────────────────
@@ -56,6 +58,9 @@ pub struct LifetimeStats {
     /// Lifetime count of false positives (ham that was classified as spam/unsure).
     #[serde(default)]
     pub false_positives: u64,
+    /// Lifetime count of spam messages deleted by auto-cleanup.
+    #[serde(default)]
+    pub spam_cleaned_up: u64,
 }
 
 // ─── Stats File ──────────────────────────────────────────────────────────────
@@ -229,6 +234,23 @@ impl StatisticsManager {
             inner.session.ham_trained += 1;
             inner.lifetime.total_ham_trained += 1;
         }
+    }
+
+    /// Record messages deleted by spam auto-cleanup and save.
+    pub fn on_cleanup(&self, deleted: u32) {
+        if deleted == 0 {
+            return;
+        }
+        let mut inner = match self.inner.lock() {
+            Ok(guard) => guard,
+            Err(e) => {
+                eprintln!("Error: statistics lock poisoned in on_cleanup: {}", e);
+                return;
+            }
+        };
+        inner.session.spam_cleaned_up = inner.session.spam_cleaned_up.saturating_add(deleted);
+        inner.lifetime.spam_cleaned_up += u64::from(deleted);
+        Self::save_inner(&mut inner);
     }
 
     /// Record an untrain event, decrementing the lifetime training counter.

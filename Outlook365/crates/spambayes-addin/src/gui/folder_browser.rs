@@ -42,7 +42,7 @@ pub enum SelectionMode {
 ///
 /// Represents either a message store (top-level) or a folder within a store.
 /// Children are nested sub-folders.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Deserialize)]
 pub struct FolderNode {
     /// Display name (e.g., "Inbox", "Personal Folders").
     pub name: String,
@@ -79,6 +79,33 @@ pub struct NullFolderProvider;
 impl FolderProvider for NullFolderProvider {
     fn load_folder_tree(&self) -> Result<Vec<FolderNode>, String> {
         Ok(Vec::new())
+    }
+}
+
+// ─── UnavailableFolderProvider ───────────────────────────────────────────────
+
+/// Last error from the startup MAPI folder load, if it failed.
+static FOLDER_LOAD_ERROR: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// Record why the startup MAPI folder load failed.
+pub fn set_folder_load_error(message: String) {
+    if let Ok(mut guard) = FOLDER_LOAD_ERROR.lock() {
+        *guard = Some(message);
+    }
+}
+
+/// Provider used when the folder tree could not be loaded. It returns an
+/// error so the browser reports the cause instead of showing a blank list.
+pub struct UnavailableFolderProvider;
+
+impl FolderProvider for UnavailableFolderProvider {
+    fn load_folder_tree(&self) -> Result<Vec<FolderNode>, String> {
+        let detail = FOLDER_LOAD_ERROR
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .unwrap_or_else(|| "The Outlook folder list was not loaded.".to_string());
+        Err(detail)
     }
 }
 

@@ -25,6 +25,7 @@ use crate::StorageError;
 
 /// Python pickle classifier file extensions (in priority order).
 const PICKLE_EXTENSIONS: &[&str] = &[
+    "default_bayes_database.pck", // Python Outlook add-in, pickle storage
     "hammie.db",       // Default Python SpamBayes classifier filename
     "classifier.pkl",
     "classifier.pik",
@@ -37,6 +38,7 @@ const PICKLE_EXTENSIONS: &[&str] = &[
 /// - ndbm: `.dir` + `.pag` files
 /// - dumbdbm: `.dir` + `.dat` + `.bak` files
 const DBM_EXTENSIONS: &[&str] = &[
+    "default_bayes_database.db", // Python Outlook add-in, dbm storage (dumbdbm: .db.dir/.dat)
     "hammie.db",
     "spambayes.db",
 ];
@@ -219,6 +221,10 @@ fn detect_messageinfo_in_dirs(search_dirs: &[PathBuf]) -> Option<PathBuf> {
 fn import_classifier_pickle(
     path: &Path,
 ) -> Result<(ClassifierState, HashMap<Vec<u8>, WordInfo>), StorageError> {
+    // A `.dir` index means a Python dumbdbm database (`<base>.dir` + `<base>.dat`).
+    if path.extension().and_then(|e| e.to_str()) == Some("dir") {
+        return crate::dumbdbm::import_dumbdbm_classifier(&path.with_extension(""));
+    }
     PickleImporter::import_pickle(path)
 }
 
@@ -282,7 +288,32 @@ fn import_messageinfo_db(path: &Path) -> Result<HashMap<Vec<u8>, MessageInfo>, S
 pub fn migrate_databases(data_dir: &Path) -> Option<MigrationResult> {
     let classifier_path = detect_python_classifier_db(data_dir);
     let messageinfo_path = detect_python_messageinfo_db(data_dir);
+    migrate_from_paths(classifier_path, messageinfo_path)
+}
 
+/// Migrate Python databases found in exactly the given directories.
+///
+/// Unlike [`migrate_databases`], this does not search the Rust data directory
+/// or the default `%APPDATA%` / `%LOCALAPPDATA%` locations, so it never
+/// mistakes the Rust add-in's own `spambayes.db` for a Python database.
+#[must_use]
+pub fn migrate_databases_from_dirs(search_dirs: &[PathBuf]) -> Option<MigrationResult> {
+    migrate_from_paths(
+        detect_classifier_in_dirs(search_dirs),
+        detect_messageinfo_in_dirs(search_dirs),
+    )
+}
+
+/// Detect the Python classifier database in exactly the given directories.
+#[must_use]
+pub fn detect_python_classifier_db_in(search_dirs: &[PathBuf]) -> Option<PathBuf> {
+    detect_classifier_in_dirs(search_dirs)
+}
+
+fn migrate_from_paths(
+    classifier_path: Option<PathBuf>,
+    messageinfo_path: Option<PathBuf>,
+) -> Option<MigrationResult> {
     // If no Python databases are found at all, nothing to migrate.
     if classifier_path.is_none() && messageinfo_path.is_none() {
         return None;

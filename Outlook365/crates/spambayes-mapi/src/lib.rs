@@ -51,6 +51,8 @@
 
 pub mod errors;
 #[cfg(target_os = "windows")]
+pub mod cleanup_table;
+#[cfg(target_os = "windows")]
 pub mod folder;
 #[cfg(target_os = "windows")]
 pub mod message;
@@ -61,6 +63,11 @@ pub mod store;
 
 // Re-export the error type for convenient access.
 pub use errors::MsgStoreError;
+#[cfg(target_os = "windows")]
+pub use cleanup_table::{
+    chunk_entry_ids, filetime_to_unix, unix_to_filetime, CleanupRow, ContentsTable,
+    DeliveryTimeRestriction,
+};
 #[cfg(target_os = "windows")]
 pub use message::FieldValue;
 #[cfg(target_os = "windows")]

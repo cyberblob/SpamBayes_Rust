@@ -46,7 +46,7 @@ For a proper Windows Setup wizard with Add/Remove Programs integration:
    ```
    "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" installer\spambayes_outlook.iss
    ```
-5. Output: `installer\output\SpamBayes_Outlook_Setup_0.3.0a9.exe`
+5. Output: `installer\output\SpamBayes_Outlook_Setup_0.3.0a11.exe`
 
 ### What the InnoSetup installer does
 
@@ -57,6 +57,34 @@ For a proper Windows Setup wizard with Add/Remove Programs integration:
 - Registers the COM DLL via `regsvr32`
 - Adds an entry in Windows Add/Remove Programs
 - Clean uninstall (deregisters COM, removes files, cleans registry)
+
+## Moving from the Python SpamBayes add-in
+
+If the installer finds Python SpamBayes data (`%APPDATA%\SpamBayes` or `C:\spambayes`)
+or a registered Python COM add-in, it shows a **Move from Python SpamBayes** page.
+When ticked, `spambayes_migrate.exe` runs after the files are installed and:
+
+- copies the Python settings (`Outlook.ini` etc.) to `%LOCALAPPDATA%\SpamBayes\default.ini`
+- converts the Python classifier (`default_bayes_database.db.dir/.dat` or `.pck`) to `spambayes.db`
+- unregisters the Python add-in (CLSID `{3556EDEE-FC91-4cf2-A0E4-7489747BAB10}`), HKLM and HKCU, both registry views
+- saves everything it replaces or removes under `%LOCALAPPDATA%\SpamBayes\migration_backup\<id>\`
+
+The Python files are never changed. Per-message history is not imported.
+The tick box is off by default when Rust training data already exists.
+
+Undo with the Start-menu shortcut **Roll back to Python SpamBayes**, or from a prompt:
+
+```cmd
+spambayes_migrate detect              REM show what would be migrated
+spambayes_migrate migrate --dry-run   REM preview
+spambayes_migrate migrate [--source DIR]...
+spambayes_migrate list                REM recorded migrations
+spambayes_migrate rollback [--backup migration-<id>]
+```
+
+Rollback restores the previous Rust files, re-imports the Python registry keys
+(asking for elevation when HKLM keys are involved) and points `SpamBayes.OutlookAddin`
+back at the Python CLSID. Re-run the installer to switch to the Rust add-in again.
 
 ## Manual Registration
 

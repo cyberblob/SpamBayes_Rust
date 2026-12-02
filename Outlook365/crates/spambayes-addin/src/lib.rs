@@ -73,11 +73,13 @@
 
 pub mod addin_core;
 pub mod class_factory;
+pub mod cleanup_worker;
 pub mod com_invoke;
 pub mod error_reporter;
 pub mod export;
 pub mod filter;
 pub mod folder_sink;
+pub mod folder_tree_export;
 #[cfg(feature = "gui")]
 pub mod gui;
 pub mod help_content;
@@ -96,8 +98,8 @@ pub mod timer;
 pub mod toolbar;
 pub mod tooltip_manager;
 pub mod train;
-#[cfg(feature = "gui")]
 pub mod training_bridge;
+pub mod training_ipc;
 pub mod updater;
 pub mod version_manifest;
 pub mod wizard;

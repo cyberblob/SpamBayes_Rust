@@ -146,22 +146,63 @@ fn main() {
         Err(_) => AppConfig::default(),
     };
 
-    // Load folder tree from MAPI on a background thread while GTK initializes.
-    // This runs concurrently so it doesn't delay the window appearing.
-    let folder_tree_handle = std::thread::spawn(|| {
+    // Folder tree source, in order of preference:
+    // 1. `--folder-tree <path>` exported by the add-in DLL from inside Outlook.
+    //    Required for 32-bit Outlook: this exe is 64-bit and cannot log on to
+    //    32-bit MAPI.
+    // 2. Our own MAPI load (works when Outlook is 64-bit or when the Manager
+    //    is started standalone).
+    let exported_tree_path = folder_tree_arg();
+    let folder_tree_handle = std::thread::spawn(move || {
+        use spambayes_addin::gui::folder_browser::{set_folder_load_error, FolderProvider};
         use spambayes_addin::gui::mapi_folder_provider::MapiFolderProvider;
-        use spambayes_addin::gui::folder_browser::FolderProvider;
+
+        if let Some(path) = exported_tree_path {
+            match read_exported_tree(&path) {
+                Ok(t) => {
+                    manager_log(&format!(
+                        "Manager: folder tree read from {}: {} store(s), {} folder node(s)",
+                        path.display(),
+                        t.len(),
+                        count_nodes(&t)
+                    ));
+                    return Some(t);
+                }
+                Err(e) => manager_log(&format!(
+                    "Manager: could not read exported folder tree {}: {e}; trying MAPI",
+                    path.display()
+                )),
+            }
+        }
 
         // COM must be initialized on this thread for MAPI access.
         unsafe {
-            windows::Win32::System::Com::CoInitializeEx(
+            let _ = windows::Win32::System::Com::CoInitializeEx(
                 None,
                 windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
-            ).ok();
+            );
         }
 
         let provider = MapiFolderProvider::load();
-        let tree = provider.load_folder_tree().ok();
+        let tree = match provider.load_folder_tree() {
+            Ok(t) => {
+                manager_log(&format!(
+                    "Manager: folder tree loaded via MAPI: {} store(s), {} folder node(s)",
+                    t.len(),
+                    count_nodes(&t)
+                ));
+                Some(t)
+            }
+            Err(e) => {
+                let msg = format!(
+                    "{e}\n\nIf Outlook is 32-bit, open the Manager from the SpamBayes \
+                     button in Outlook so the add-in can supply the folder list."
+                );
+                manager_log(&format!("Manager: folder tree load via MAPI failed: {e}"));
+                set_folder_load_error(msg);
+                None
+            }
+        };
 
         unsafe { windows::Win32::System::Com::CoUninitialize(); }
         tree
@@ -217,6 +258,16 @@ fn main() {
         stats.manually_classified_spam = nspam;
         stats.ham_trained = nham;
         stats.spam_trained = nspam;
+        // When launched by the add-in, train inside Outlook instead: this exe
+        // is 64-bit and cannot use 32-bit Outlook's MAPI, and training there
+        // keeps Outlook's live classifier current.
+        let executor: Arc<dyn spambayes_addin::gui::tabs::TrainingExecutor> =
+            if std::env::args().any(|a| a == spambayes_addin::training_ipc::TRAIN_VIA_ADDIN_ARG) {
+                manager_log("Manager: batch training will run inside Outlook (add-in)");
+                Arc::new(spambayes_addin::training_ipc::AddinTrainingExecutor::new(data_dir.clone()))
+            } else {
+                executor
+            };
         runtime.show_manager_or_wizard_with_training(
             state,
             config,
@@ -254,4 +305,44 @@ fn main() {
     unsafe {
         windows::Win32::System::Com::CoUninitialize();
     }
+}
+
+/// Append a line to the shared debug log.
+fn manager_log(line: &str) {
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(get_data_directory().join("addin_debug.log"))
+    {
+        use std::io::Write;
+        let _ = writeln!(f, "{line}");
+    }
+}
+
+/// Value of `--folder-tree <path>`, if given.
+fn folder_tree_arg() -> Option<PathBuf> {
+    let mut args = std::env::args_os().skip(1);
+    while let Some(a) = args.next() {
+        if a == spambayes_addin::folder_tree_export::FOLDER_TREE_ARG {
+            return args.next().map(PathBuf::from);
+        }
+    }
+    None
+}
+
+/// Read the JSON folder tree written by the add-in DLL.
+fn read_exported_tree(
+    path: &std::path::Path,
+) -> Result<Vec<spambayes_addin::gui::folder_browser::FolderNode>, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+    let tree: Vec<spambayes_addin::gui::folder_browser::FolderNode> =
+        serde_json::from_str(&text).map_err(|e| e.to_string())?;
+    if tree.is_empty() {
+        return Err("file contains no stores".to_string());
+    }
+    Ok(tree)
+}
+
+fn count_nodes(nodes: &[spambayes_addin::gui::folder_browser::FolderNode]) -> usize {
+    nodes.iter().map(|n| 1 + count_nodes(&n.children)).sum()
 }

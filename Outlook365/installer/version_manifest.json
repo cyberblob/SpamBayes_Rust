@@ -1,7 +1,7 @@
 {
-    "version":  "0.3.0-alpha.9",
+    "version":  "0.3.0-alpha.11",
     "build_number":  0,
-    "release_date":  "2026-10-01",
+    "release_date":  "2026-12-02",
     "download_url":  "https://github.com/cyberblob/SpamBayes_Rust/releases/latest",
     "installer_url":  "",
     "release_notes":  "",

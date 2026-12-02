@@ -132,6 +132,15 @@ fn detect_python_config_in_dirs(
     None
 }
 
+/// Detect a Python `SpamBayes` INI config in exactly the given directories.
+///
+/// Unlike [`detect_python_config`], no directory is treated as the Rust data
+/// directory, so every `.ini` file in `search_dirs` is a candidate.
+#[must_use]
+pub fn detect_python_config_in(search_dirs: &[PathBuf], profile_name: &str) -> Option<PathBuf> {
+    detect_python_config_in_dirs(search_dirs, Path::new(""), profile_name)
+}
+
 /// Migrate a Python `SpamBayes` INI config file, returning the loaded `AppConfig`.
 ///
 /// This reads the Python INI file using the same parser that `AppConfig::load`

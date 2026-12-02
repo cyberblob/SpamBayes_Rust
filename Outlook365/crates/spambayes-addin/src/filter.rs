@@ -24,7 +24,7 @@
 //! timestamps on spam messages, and marking messages as read per configuration.
 
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use spambayes_config::{FilterAction, FilterConfig, FilterNowConfig, FolderId, GeneralConfig};
 use spambayes_core::classifier::Classifier;
@@ -235,6 +235,114 @@ pub struct CleanupResult {
     pub skipped_count: u32,
     /// Number of messages that failed to delete.
     pub error_count: u32,
+}
+
+/// Outcome of applying the retention rule to one message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Decision {
+    /// Message has exceeded the retention period and should be deleted.
+    Delete,
+    /// Message is within the retention period.
+    Keep,
+    /// No usable timestamp; message is skipped.
+    Skip,
+}
+
+/// Pure retention rule shared by `cleanup_old_spam` and `cleanup_batch`.
+///
+/// `timestamp` is the cleanup timestamp (or the received-time fallback) in
+/// seconds since the UNIX epoch. A message is deleted when its age in whole
+/// days is at least `days`.
+#[must_use]
+pub fn is_expired(timestamp: Option<i64>, now: i64, days: u32) -> Decision {
+    match timestamp {
+        None => Decision::Skip,
+        Some(ts) => {
+            let age_days = now.saturating_sub(ts) / 86400;
+            if age_days >= i64::from(days) {
+                Decision::Delete
+            } else {
+                Decision::Keep
+            }
+        }
+    }
+}
+
+/// Batched folder access for spam auto-cleanup.
+///
+/// Implementations keep at most `max` messages open per `next_batch` call.
+pub trait BatchCleanupProvider {
+    /// Start a run. `cutoff` is `now - days * 86400` (seconds since epoch);
+    /// implementations may use it to pre-filter candidates.
+    fn begin(&mut self, folder_id: &FolderId, cutoff: i64) -> Result<(), MsgStoreError>;
+
+    /// Return up to `max` messages. An empty vector means the run is finished.
+    fn next_batch(&mut self, max: usize) -> Result<Vec<Box<dyn CleanupMessage>>, MsgStoreError>;
+}
+
+/// Result of one `cleanup_batch` call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BatchOutcome {
+    /// More messages may remain; call again.
+    More,
+    /// The run is finished and the summary was logged.
+    Done,
+}
+
+/// State kept between batch ticks of one cleanup run.
+#[derive(Debug)]
+pub struct CleanupSession {
+    /// Messages examined so far.
+    pub examined: u32,
+    /// Messages deleted.
+    pub deleted: u32,
+    /// Messages skipped (no timestamp).
+    pub skipped: u32,
+    /// Messages whose delete failed (not retried in this run).
+    pub failed: u32,
+    /// Messages kept (within retention).
+    pub kept: u32,
+    /// When the run started.
+    pub start: Instant,
+    /// Examined count at which the next progress line is logged.
+    pub next_progress: u32,
+    begun: bool,
+}
+
+/// Number of examined messages between progress log lines.
+const CLEANUP_PROGRESS_INTERVAL: u32 = 1000;
+
+impl CleanupSession {
+    /// Create a new session starting now.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            examined: 0,
+            deleted: 0,
+            skipped: 0,
+            failed: 0,
+            kept: 0,
+            start: Instant::now(),
+            next_progress: CLEANUP_PROGRESS_INTERVAL,
+            begun: false,
+        }
+    }
+
+    /// Counts as a [`CleanupResult`].
+    #[must_use]
+    pub fn result(&self) -> CleanupResult {
+        CleanupResult {
+            deleted_count: self.deleted,
+            skipped_count: self.skipped,
+            error_count: self.failed,
+        }
+    }
+}
+
+impl Default for CleanupSession {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 // ─── FilterResult ────────────────────────────────────────────────────────────
@@ -777,15 +885,21 @@ impl FilterEngine {
                         "cleanup_old_spam: using CleanupTimestamp={}", ts
                     ));
                 }
-                ts
+                Some(ts)
             } else if let Some(FieldValue::Integer(ts)) = msg.get_field("ReceivedTime") {
                 if let Some(logger) = &self.logger {
                     logger.verbose("filter", &format!(
                         "cleanup_old_spam: using ReceivedTime fallback={}", ts
                     ));
                 }
-                ts
+                Some(ts)
             } else {
+                None
+            };
+
+            let decision = is_expired(timestamp, now_secs, self.config.spam_auto_cleanup_days);
+
+            let Some(ts) = timestamp else {
                 // No timestamp available at all — skip.
                 if let Some(logger) = &self.logger {
                     logger.verbose("filter", "cleanup_old_spam: no timestamp or ReceivedTime, skipping");
@@ -794,22 +908,18 @@ impl FilterEngine {
                 continue;
             };
 
-            // Requirement 18.2: Calculate age in whole days.
-            let age_days = (now_secs - timestamp) / 86400;
+            // Requirement 18.2: age in whole days (for logging only; the rule is in is_expired).
+            let age_days = (now_secs - ts) / 86400;
 
             if let Some(logger) = &self.logger {
-                let decision = if age_days >= i64::from(self.config.spam_auto_cleanup_days) {
-                    "DELETE"
-                } else {
-                    "RETAIN"
-                };
+                let label = if decision == Decision::Delete { "DELETE" } else { "RETAIN" };
                 logger.verbose("filter", &format!(
                     "cleanup_old_spam: age={} days, threshold={} days \u{2192} {}",
-                    age_days, self.config.spam_auto_cleanup_days, decision
+                    age_days, self.config.spam_auto_cleanup_days, label
                 ));
             }
 
-            if age_days >= i64::from(self.config.spam_auto_cleanup_days) {
+            if decision == Decision::Delete {
                 // Message has exceeded retention period — delete it.
                 if let Some(logger) = &self.logger {
                     logger.verbose("filter", &format!(
@@ -840,6 +950,106 @@ impl FilterEngine {
         }
 
         Ok(result)
+    }
+
+    /// Run one batch of spam auto-cleanup.
+    ///
+    /// On the first call the provider's `begin` is invoked. Each call fetches up
+    /// to `max` messages, evaluates them with [`is_expired`], deletes the expired
+    /// ones, then drops the batch to release the items. Failed deletes are
+    /// counted and not retried in this run. Logs one progress line per 1,000
+    /// examined messages and one summary when the run finishes.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`FilterError`] if the spam folder is not configured or the
+    /// provider fails.
+    pub fn cleanup_batch(
+        &self,
+        provider: &mut dyn BatchCleanupProvider,
+        session: &mut CleanupSession,
+        max: usize,
+    ) -> Result<BatchOutcome, FilterError> {
+        if !self.config.spam_auto_cleanup_enabled {
+            return Ok(BatchOutcome::Done);
+        }
+
+        let days = self.config.spam_auto_cleanup_days;
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs() as i64);
+
+        if !session.begun {
+            let Some(spam_folder_id) = self.config.spam_folder_id.clone() else {
+                return Err(FilterError::DestinationFolderUnavailable(
+                    "spam folder not configured for auto-cleanup".to_string(),
+                ));
+            };
+            let cutoff = now_secs - i64::from(days) * 86400;
+            provider.begin(&spam_folder_id, cutoff)?;
+            session.begun = true;
+        }
+
+        let mut batch = provider.next_batch(max.max(1))?;
+
+        if batch.is_empty() {
+            if let Some(logger) = &self.logger {
+                logger.log(crate::LogLevel::Info, "filter", &format!(
+                    "cleanup: complete — examined={}, deleted={}, skipped={}, failed={}, elapsed={:.1}s",
+                    session.examined,
+                    session.deleted,
+                    session.skipped,
+                    session.failed,
+                    session.start.elapsed().as_secs_f64()
+                ));
+            }
+            return Ok(BatchOutcome::Done);
+        }
+
+        // Evaluate, then delete, within the batch.
+        for msg in &mut batch {
+            session.examined += 1;
+            let timestamp = if let Some(FieldValue::Integer(ts)) = msg.get_field(CLEANUP_FIELD) {
+                Some(ts)
+            } else if let Some(FieldValue::Integer(ts)) = msg.get_field("ReceivedTime") {
+                Some(ts)
+            } else {
+                None
+            };
+
+            match is_expired(timestamp, now_secs, days) {
+                Decision::Skip => session.skipped += 1,
+                Decision::Keep => session.kept += 1,
+                Decision::Delete => match msg.delete() {
+                    Ok(()) => session.deleted += 1,
+                    Err(e) => {
+                        session.failed += 1;
+                        if let Some(logger) = &self.logger {
+                            logger.log(crate::LogLevel::Error, "filter", &format!(
+                                "cleanup: delete failed: {e}"
+                            ));
+                        }
+                    }
+                },
+            }
+        }
+
+        // Release all items in the batch.
+        drop(batch);
+
+        if session.examined >= session.next_progress {
+            if let Some(logger) = &self.logger {
+                logger.log(crate::LogLevel::Info, "filter", &format!(
+                    "cleanup: progress — examined={}, deleted={}, skipped={}, failed={}",
+                    session.examined, session.deleted, session.skipped, session.failed
+                ));
+            }
+            while session.next_progress <= session.examined {
+                session.next_progress += CLEANUP_PROGRESS_INTERVAL;
+            }
+        }
+
+        Ok(BatchOutcome::More)
     }
 
     /// Process all messages in folders (Filter Now operation).
@@ -3307,6 +3517,1110 @@ mod tests {
                         "Expected DestinationFolderUnavailable, got: {:?}", other),
                 }
             }
+        }
+    }
+
+    // ─── Preservation baseline: spam cleanup UI freeze fix ───────────────
+    //
+    // Spec: .kiro/specs/spam-cleanup-ui-freeze-fix (Task 2, Property 2).
+    // Records the deleted set, skipped set, error set and counts of
+    // `cleanup_old_spam` for folders with N <= B (B = 200). Observed on
+    // UNFIXED code; must keep passing after the fix.
+    //
+    // **Validates: Requirements 3.1, 3.2, 3.3, 3.4, 3.5, 3.7, 3.8**
+    mod cleanup_freeze_preservation_tests {
+        use super::*;
+        use proptest::prelude::*;
+        use std::cell::RefCell;
+        use std::collections::BTreeSet;
+        use std::rc::Rc;
+
+        /// Max folder size for the preserved (non-bug) domain.
+        const B: usize = 200;
+        const HOUR: i64 = 3600;
+        const DAY: i64 = 86_400;
+
+        #[derive(Default)]
+        struct Log {
+            deleted: BTreeSet<usize>,
+            requested: Vec<FolderId>,
+        }
+
+        struct RecMsg {
+            id: usize,
+            cleanup_ts: Option<i64>,
+            received: Option<i64>,
+            fail: bool,
+            log: Rc<RefCell<Log>>,
+        }
+
+        impl CleanupMessage for RecMsg {
+            fn get_field(&self, name: &str) -> Option<FieldValue> {
+                let v = match name {
+                    "SpamBayesCleanupTimestamp" => self.cleanup_ts,
+                    "ReceivedTime" => self.received,
+                    _ => None,
+                };
+                v.map(FieldValue::Integer)
+            }
+            fn delete(&mut self) -> Result<(), MsgStoreError> {
+                if self.fail {
+                    return Err(MsgStoreError::NotFound("gone".to_string()));
+                }
+                self.log.borrow_mut().deleted.insert(self.id);
+                Ok(())
+            }
+        }
+
+        struct RecProvider {
+            specs: RefCell<Option<Vec<RecMsg>>>,
+            log: Rc<RefCell<Log>>,
+        }
+
+        impl CleanupProvider for RecProvider {
+            fn get_spam_folder_messages(
+                &self,
+                folder_id: &FolderId,
+            ) -> Result<Vec<Box<dyn CleanupMessage>>, MsgStoreError> {
+                self.log.borrow_mut().requested.push(folder_id.clone());
+                Ok(self
+                    .specs
+                    .borrow_mut()
+                    .take()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|m| Box::new(m) as Box<dyn CleanupMessage>)
+                    .collect())
+            }
+        }
+
+        /// (cleanup age secs, received age secs, delete fails)
+        type Spec = (Option<i64>, Option<i64>, bool);
+
+        struct Outcome {
+            result: CleanupResult,
+            deleted: BTreeSet<usize>,
+            requested: Vec<FolderId>,
+        }
+
+        fn run(specs: &[Spec], days: u32, enabled: bool) -> Outcome {
+            let now = now_secs();
+            let log = Rc::new(RefCell::new(Log::default()));
+            let msgs: Vec<RecMsg> = specs
+                .iter()
+                .enumerate()
+                .map(|(id, (c, r, fail))| RecMsg {
+                    id,
+                    cleanup_ts: c.map(|a| now - a),
+                    received: r.map(|a| now - a),
+                    fail: *fail,
+                    log: Rc::clone(&log),
+                })
+                .collect();
+            let mut provider = RecProvider {
+                specs: RefCell::new(Some(msgs)),
+                log: Rc::clone(&log),
+            };
+            let config = FilterConfig {
+                spam_auto_cleanup_enabled: enabled,
+                spam_auto_cleanup_days: days,
+                spam_folder_id: Some(make_spam_folder_id()),
+                ..FilterConfig::default()
+            };
+            let result = make_engine(config).cleanup_old_spam(&mut provider).unwrap();
+            let l = log.borrow();
+            Outcome {
+                result,
+                deleted: l.deleted.clone(),
+                requested: l.requested.clone(),
+            }
+        }
+
+        /// Reference model of the retention rule (observed baseline).
+        /// Returns (deleted ids, skipped count, error count).
+        fn model(specs: &[Spec], days: u32) -> (BTreeSet<usize>, u32, u32) {
+            let mut deleted = BTreeSet::new();
+            let (mut skipped, mut errors) = (0, 0);
+            for (id, (c, r, fail)) in specs.iter().enumerate() {
+                match c.or(*r) {
+                    None => skipped += 1,
+                    Some(age_secs) => {
+                        if age_secs / DAY >= i64::from(days) {
+                            if *fail {
+                                errors += 1;
+                            } else {
+                                deleted.insert(id);
+                            }
+                        }
+                    }
+                }
+            }
+            (deleted, skipped, errors)
+        }
+
+        #[test]
+        fn boundary_days_minus_one_keep_days_and_plus_one_delete() {
+            let days = 30u32;
+            let d = i64::from(days);
+            // Offset by an hour so the integer day never straddles a second tick.
+            let specs: Vec<Spec> = vec![
+                (Some((d - 1) * DAY + HOUR), None, false),
+                (Some(d * DAY + HOUR), None, false),
+                (Some((d + 1) * DAY + HOUR), None, false),
+            ];
+            let o = run(&specs, days, true);
+            assert_eq!(o.deleted, BTreeSet::from([1usize, 2]));
+            assert_eq!(o.result.deleted_count, 2);
+            assert_eq!(o.result.skipped_count, 0);
+            assert_eq!(o.result.error_count, 0);
+        }
+
+        #[test]
+        fn fallback_to_received_time_and_skip_when_neither() {
+            let specs: Vec<Spec> = vec![
+                (None, Some(60 * DAY + HOUR), false), // fallback, expired
+                (None, Some(DAY + HOUR), false),      // fallback, kept
+                (None, None, false),                  // skipped
+            ];
+            let o = run(&specs, 30, true);
+            assert_eq!(o.deleted, BTreeSet::from([0usize]));
+            assert_eq!(o.result.deleted_count, 1);
+            assert_eq!(o.result.skipped_count, 1);
+            assert_eq!(o.result.error_count, 0);
+        }
+
+        #[test]
+        fn empty_folder_completes_without_error() {
+            let o = run(&[], 30, true);
+            assert_eq!(
+                o.result,
+                CleanupResult { deleted_count: 0, skipped_count: 0, error_count: 0 }
+            );
+            assert!(o.deleted.is_empty());
+        }
+
+        #[test]
+        fn only_configured_spam_folder_is_requested() {
+            let o = run(&[(Some(60 * DAY + HOUR), None, false)], 30, true);
+            assert_eq!(o.requested, vec![make_spam_folder_id()]);
+        }
+
+        #[test]
+        fn disabled_does_not_touch_provider() {
+            let o = run(&[(Some(60 * DAY + HOUR), None, false)], 30, false);
+            assert!(o.requested.is_empty());
+            assert!(o.deleted.is_empty());
+            assert_eq!(o.result.deleted_count, 0);
+        }
+
+        #[test]
+        fn unconfigured_folder_still_errors() {
+            let config = FilterConfig {
+                spam_auto_cleanup_enabled: true,
+                spam_auto_cleanup_days: 30,
+                spam_folder_id: None,
+                ..FilterConfig::default()
+            };
+            let mut provider = MockCleanupProvider::new(vec![]);
+            let r = make_engine(config).cleanup_old_spam(&mut provider);
+            assert!(matches!(r, Err(FilterError::DestinationFolderUnavailable(_))));
+        }
+
+        fn spec_strategy() -> impl Strategy<Value = Spec> {
+            let age = prop::option::of((0i64..200, 0i64..23).prop_map(|(d, h)| d * DAY + (h + 1) * HOUR / 2 + HOUR / 2));
+            (age.clone(), age, prop::bool::weighted(0.1))
+        }
+
+        proptest! {
+            /// **Property 2: Preservation** - deleted set, skipped count and
+            /// error count equal the retention model for any N <= B folder.
+            ///
+            /// **Validates: Requirements 3.1, 3.2, 3.3, 3.5, 3.7, 3.8**
+            #[test]
+            fn prop_cleanup_matches_retention_baseline(
+                specs in prop::collection::vec(spec_strategy(), 0..=B),
+                days in 0u32..=90,
+            ) {
+                let o = run(&specs, days, true);
+                let (deleted, skipped, errors) = model(&specs, days);
+                prop_assert_eq!(&o.deleted, &deleted);
+                prop_assert_eq!(o.result.deleted_count as usize, deleted.len());
+                prop_assert_eq!(o.result.skipped_count, skipped);
+                prop_assert_eq!(o.result.error_count, errors);
+                prop_assert_eq!(o.requested.len(), 1);
+                prop_assert_eq!(&o.requested[0], &make_spam_folder_id());
+            }
+
+            /// **Property 2 (disabled)**: disabled cleanup never requests
+            /// messages and reports zero counts.
+            ///
+            /// **Validates: Requirements 3.4**
+            #[test]
+            fn prop_disabled_is_noop(
+                specs in prop::collection::vec(spec_strategy(), 0..=20),
+                days in 0u32..=90,
+            ) {
+                let o = run(&specs, days, false);
+                prop_assert!(o.requested.is_empty());
+                prop_assert!(o.deleted.is_empty());
+                prop_assert_eq!(
+                    o.result,
+                    CleanupResult { deleted_count: 0, skipped_count: 0, error_count: 0 }
+                );
+            }
+        }
+    }
+}
+
+// ─── Bug-condition exploration: spam cleanup UI freeze ───────────────────────
+//
+// Spec: .kiro/specs/spam-cleanup-ui-freeze-fix (Task 1, Property 1).
+//
+// These tests encode the EXPECTED (fixed) behavior and are EXPECTED TO FAIL on
+// unfixed code. They use a counting mock provider/message to observe how many
+// items are open at once, how many `get_field` calls and log lines a run
+// costs, whether each item is released (dropped) exactly once, and whether the
+// deleted set equals the expected set.
+//
+// Overlap guard: the real entry point (`cleanup_timer_proc` in addin_core.rs)
+// is an `unsafe extern "system"` WM_TIMER callback driven by process globals
+// and cannot be called from a unit test. The seam used here is a source-level
+// check that `addin_core.rs` defines a `CLEANUP_RUNNING` flag claimed with
+// `compare_exchange` inside `cleanup_timer_proc`.
+#[cfg(test)]
+mod cleanup_freeze_bug_condition_tests {
+    use super::*;
+    use proptest::prelude::*;
+    use spambayes_config::FolderId;
+    use spambayes_storage::{ClassifierState, MessageInfo, StorageError, WordChange};
+    use std::cell::RefCell;
+    use std::collections::{BTreeSet, HashMap};
+    use std::rc::Rc;
+
+    /// Batch limit B: max items that may be held open at once.
+    const B: usize = 200;
+    /// Scoped folder size N (N > B triggers the bug condition).
+    const N: usize = 5_000;
+    /// Max `get_field` calls allowed in any single `cleanup_batch` call.
+    const GET_FIELD_BUDGET: usize = B;
+    /// Max log lines allowed per run (progress lines + one summary).
+    const LOG_LINE_BUDGET: usize = 50;
+    const RETENTION_DAYS: u32 = 30;
+
+    struct NoStorage;
+    impl StorageBackend for NoStorage {
+        fn load(&mut self) -> Result<ClassifierState, StorageError> {
+            Ok(ClassifierState::default())
+        }
+        fn store(
+            &mut self,
+            _s: &ClassifierState,
+            _c: &HashMap<Vec<u8>, WordChange>,
+        ) -> Result<(), StorageError> {
+            Ok(())
+        }
+        fn close(&mut self) -> Result<(), StorageError> {
+            Ok(())
+        }
+    }
+
+    struct NoDb;
+    impl MessageDatabase for NoDb {
+        fn load_msg(&self, _k: &[u8]) -> Option<MessageInfo> {
+            None
+        }
+        fn store_msg(&mut self, _k: &[u8], _i: &MessageInfo) {}
+        fn remove_msg(&mut self, _k: &[u8]) {}
+    }
+
+    /// Shared counters observed by the mock provider and messages.
+    #[derive(Default)]
+    struct Counters {
+        live: usize,
+        max_live: usize,
+        get_field_calls: usize,
+        drops: HashMap<usize, u32>,
+        deleted: BTreeSet<usize>,
+    }
+
+    struct CountingMessage {
+        id: usize,
+        timestamp: i64,
+        c: Rc<RefCell<Counters>>,
+    }
+
+    impl CleanupMessage for CountingMessage {
+        fn get_field(&self, name: &str) -> Option<FieldValue> {
+            self.c.borrow_mut().get_field_calls += 1;
+            (name == CLEANUP_FIELD).then_some(FieldValue::Integer(self.timestamp))
+        }
+        fn delete(&mut self) -> Result<(), MsgStoreError> {
+            self.c.borrow_mut().deleted.insert(self.id);
+            Ok(())
+        }
+    }
+
+    impl Drop for CountingMessage {
+        fn drop(&mut self) {
+            let mut c = self.c.borrow_mut();
+            c.live -= 1;
+            *c.drops.entry(self.id).or_insert(0) += 1;
+        }
+    }
+
+    /// Provider that materializes messages exactly like the unfixed
+    /// `MapiCleanupProvider`: every item in the folder at once.
+    struct CountingProvider {
+        n: usize,
+        now: i64,
+        next: usize,
+        c: Rc<RefCell<Counters>>,
+    }
+
+    /// Even ids are expired (60 days old); odd ids are recent (1 day old).
+    fn is_expected_deleted(id: usize) -> bool {
+        id % 2 == 0
+    }
+
+    impl BatchCleanupProvider for CountingProvider {
+        fn begin(&mut self, _folder_id: &FolderId, _cutoff: i64) -> Result<(), MsgStoreError> {
+            self.next = 0;
+            Ok(())
+        }
+
+        fn next_batch(
+            &mut self,
+            max: usize,
+        ) -> Result<Vec<Box<dyn CleanupMessage>>, MsgStoreError> {
+            let end = (self.next + max).min(self.n);
+            let mut out: Vec<Box<dyn CleanupMessage>> = Vec::with_capacity(end - self.next);
+            for id in self.next..end {
+                let age_days = if is_expected_deleted(id) { 60 } else { 1 };
+                {
+                    let mut c = self.c.borrow_mut();
+                    c.live += 1;
+                    c.max_live = c.max_live.max(c.live);
+                }
+                out.push(Box::new(CountingMessage {
+                    id,
+                    timestamp: self.now - age_days * 86_400,
+                    c: Rc::clone(&self.c),
+                }));
+            }
+            self.next = end;
+            Ok(out)
+        }
+    }
+
+    struct RunMetrics {
+        max_live: usize,
+        live_at_end: usize,
+        get_field_calls: usize,
+        log_lines: usize,
+        drops: HashMap<usize, u32>,
+        deleted: BTreeSet<usize>,
+        n: usize,
+    }
+
+    fn run_cleanup(n: usize) -> RunMetrics {
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("cleanup_test.log");
+        let logger = Arc::new(Logger::new(&log_path, crate::LogLevel::Verbose).unwrap());
+
+        let config = FilterConfig {
+            spam_auto_cleanup_enabled: true,
+            spam_auto_cleanup_days: RETENTION_DAYS,
+            spam_folder_id: Some(FolderId::from_ini_str("('AABB0011', 'CCDD2233')").unwrap()),
+            ..FilterConfig::default()
+        };
+        let mut engine = FilterEngine::new(
+            config,
+            Arc::new(Mutex::new(Classifier::with_defaults())),
+            Arc::new(Mutex::new(Box::new(NoStorage) as Box<dyn StorageBackend>)),
+            Arc::new(Mutex::new(Box::new(NoDb) as Box<dyn MessageDatabase>)),
+            None,
+        );
+        engine.set_logger(Arc::clone(&logger));
+
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs() as i64);
+        let counters = Rc::new(RefCell::new(Counters::default()));
+        let mut provider = CountingProvider { n, now, next: 0, c: Rc::clone(&counters) };
+
+        let mut session = CleanupSession::new();
+        let mut max_batch_calls = 0usize;
+        loop {
+            let before = counters.borrow().get_field_calls;
+            let outcome = engine.cleanup_batch(&mut provider, &mut session, B).unwrap();
+            let after = counters.borrow().get_field_calls;
+            max_batch_calls = max_batch_calls.max(after - before);
+            if outcome != BatchOutcome::More {
+                break;
+            }
+        }
+        let expected = (0..n).filter(|i| is_expected_deleted(*i)).count() as u32;
+        assert_eq!(session.deleted, expected, "deleted_count mismatch");
+
+        let log_lines = std::fs::read_to_string(&log_path)
+            .unwrap_or_default()
+            .lines()
+            .count();
+        let c = counters.borrow();
+        RunMetrics {
+            max_live: c.max_live,
+            live_at_end: c.live,
+            get_field_calls: max_batch_calls,
+            log_lines,
+            drops: c.drops.clone(),
+            deleted: c.deleted.clone(),
+            n,
+        }
+    }
+
+    /// Collect every violated expectation so one failure lists all counterexamples.
+    fn violations(m: &RunMetrics) -> Vec<String> {
+        let mut v = Vec::new();
+        if m.max_live > B {
+            v.push(format!(
+                "items held open at once: {} (limit B={}); provider handed out the whole folder",
+                m.max_live, B
+            ));
+        }
+        if m.get_field_calls > GET_FIELD_BUDGET {
+            v.push(format!(
+                "max get_field calls in one cleanup_batch: {} for N={} (per-batch limit {}); cost grows per message",
+                m.get_field_calls, m.n, GET_FIELD_BUDGET
+            ));
+        }
+        if m.log_lines > LOG_LINE_BUDGET {
+            v.push(format!(
+                "log lines: {} for N={} (budget {}); logging grows per message",
+                m.log_lines, m.n, LOG_LINE_BUDGET
+            ));
+        }
+        let bad_release = (0..m.n)
+            .filter(|id| m.drops.get(id).copied().unwrap_or(0) != 1)
+            .count();
+        if bad_release > 0 || m.live_at_end != 0 {
+            v.push(format!(
+                "release: {bad_release} messages not released exactly once, {} still live",
+                m.live_at_end
+            ));
+        }
+        let expected: BTreeSet<usize> = (0..m.n).filter(|i| is_expected_deleted(*i)).collect();
+        if m.deleted != expected {
+            v.push(format!(
+                "deleted set differs: got {}, expected {}",
+                m.deleted.len(),
+                expected.len()
+            ));
+        }
+        v
+    }
+
+    /// **Validates: Requirements 1.1, 1.2, 1.3, 1.4, 1.5, 2.1, 2.2, 2.3, 2.4, 2.5**
+    ///
+    /// Concrete scoped case N=5,000 > B=200.
+    #[test]
+    fn bug_condition_cleanup_n5000_is_bounded() {
+        let m = run_cleanup(N);
+        let v = violations(&m);
+        assert!(v.is_empty(), "bug condition counterexamples:\n  - {}", v.join("\n  - "));
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(6))]
+
+        /// **Validates: Requirements 1.2, 1.3, 1.4, 2.2, 2.3, 2.4, 2.5**
+        ///
+        /// For any folder size N > B, cleanup holds at most B items open,
+        /// has bounded per-run cost, releases each item once, and deletes
+        /// the expected set.
+        #[test]
+        fn prop_bug_condition_cleanup_bounded_for_n_gt_b(n in (B + 1)..1_500usize) {
+            let m = run_cleanup(n);
+            let v = violations(&m);
+            prop_assert!(v.is_empty(), "N={}: {}", n, v.join("; "));
+        }
+    }
+
+    /// **Validates: Requirements 1.5, 2.6**
+    ///
+    /// A second tick while a run is active must not start a run. The timer
+    /// callback cannot be invoked from a unit test, so assert at the source
+    /// seam that `cleanup_timer_proc` claims a `CLEANUP_RUNNING` flag with
+    /// `compare_exchange` before doing work.
+    #[test]
+    fn bug_condition_second_tick_does_not_start_run() {
+        // Behavioral check on the guard used by the timer proc: while a run
+        // is active (flag kept set between batch ticks), a second tick's
+        // acquire is rejected and does not clear the active run's flag.
+        {
+            use std::sync::atomic::{AtomicBool, Ordering};
+            let flag = AtomicBool::new(false);
+            let mut first = crate::addin_core::CleanupRunGuard::try_acquire(&flag)
+                .expect("first tick starts a run");
+            first.keep_running();
+            drop(first);
+            assert!(
+                crate::addin_core::CleanupRunGuard::try_acquire(&flag).is_none(),
+                "second tick started a run while the first is active"
+            );
+            assert!(flag.load(Ordering::SeqCst));
+        }
+
+        let src = include_str!("addin_core.rs");
+        let start = src
+            .find("fn cleanup_timer_proc")
+            .expect("cleanup_timer_proc must exist");
+        let body = &src[start..];
+        let end = body.find("fn sync_timeout_timer_proc").unwrap_or(body.len());
+        let body = &body[..end];
+        assert!(
+            body.contains("CLEANUP_RUNNING")
+                && body.contains("CleanupRunGuard::try_acquire(&CLEANUP_RUNNING)"),
+            "cleanup_timer_proc has no overlap guard (no CleanupRunGuard::try_acquire on CLEANUP_RUNNING, \
+             which wraps compare_exchange): \
+             a second tick during an active run starts another run"
+        );
+    }
+}
+
+// ─── Phase 1 unit and property tests: spam cleanup UI freeze fix (task 3.4) ──
+//
+// Spec: .kiro/specs/spam-cleanup-ui-freeze-fix (Task 3.4).
+//
+// **Validates: Requirements 2.1, 2.2, 2.3, 2.4, 2.5, 2.6, 3.1, 3.2, 3.3**
+#[cfg(test)]
+mod cleanup_batch_tests {
+    use super::*;
+    use proptest::prelude::*;
+    use spambayes_config::FolderId;
+    use spambayes_storage::{ClassifierState, MessageInfo, StorageError, WordChange};
+    use std::cell::RefCell;
+    use std::collections::{BTreeSet, HashMap};
+    use std::rc::Rc;
+
+    const DAY: i64 = 86_400;
+    const HOUR: i64 = 3_600;
+
+    // ── is_expired ───────────────────────────────────────────────────────
+
+    #[test]
+    fn is_expired_boundaries() {
+        let now = 1_700_000_000;
+        let days = 30u32;
+        let d = i64::from(days) * DAY;
+        assert_eq!(is_expired(Some(now - d), now, days), Decision::Delete);
+        assert_eq!(is_expired(Some(now - d + 1), now, days), Decision::Keep);
+        assert_eq!(is_expired(Some(now - d - 1), now, days), Decision::Delete);
+        assert_eq!(is_expired(Some(now - (d - DAY)), now, days), Decision::Keep);
+        assert_eq!(is_expired(Some(now - (d + DAY)), now, days), Decision::Delete);
+    }
+
+    #[test]
+    fn is_expired_missing_value_is_skip() {
+        assert_eq!(is_expired(None, 1_700_000_000, 30), Decision::Skip);
+        assert_eq!(is_expired(None, 0, 0), Decision::Skip);
+    }
+
+    #[test]
+    fn is_expired_zero_days_deletes_current_and_past() {
+        let now = 1_700_000_000;
+        assert_eq!(is_expired(Some(now), now, 0), Decision::Delete);
+        assert_eq!(is_expired(Some(now - 1), now, 0), Decision::Delete);
+    }
+
+    #[test]
+    fn is_expired_negative_timestamps() {
+        let now = 1_700_000_000;
+        // Before the epoch: very old, so deleted.
+        assert_eq!(is_expired(Some(-1), now, 30), Decision::Delete);
+        assert_eq!(is_expired(Some(i64::MIN), now, 30), Decision::Delete);
+        // Negative "now" must not panic.
+        assert_eq!(is_expired(Some(0), -5 * DAY, 30), Decision::Keep);
+    }
+
+    #[test]
+    fn is_expired_future_timestamps_are_kept() {
+        let now = 1_700_000_000;
+        assert_eq!(is_expired(Some(now + 10 * DAY), now, 30), Decision::Keep);
+        assert_eq!(is_expired(Some(i64::MAX), now, 30), Decision::Keep);
+        // Less than a whole day in the future still ages as zero days.
+        assert_eq!(is_expired(Some(now + 10), now, 1), Decision::Keep);
+        assert_eq!(is_expired(Some(now + 10), now, 0), Decision::Delete);
+    }
+
+    #[test]
+    fn is_expired_huge_days_never_deletes() {
+        assert_eq!(is_expired(Some(0), 1_700_000_000, u32::MAX), Decision::Keep);
+    }
+
+    // ── Mock batch provider ──────────────────────────────────────────────
+
+    struct NoStorage;
+    impl StorageBackend for NoStorage {
+        fn load(&mut self) -> Result<ClassifierState, StorageError> {
+            Ok(ClassifierState::default())
+        }
+        fn store(
+            &mut self,
+            _s: &ClassifierState,
+            _c: &HashMap<Vec<u8>, WordChange>,
+        ) -> Result<(), StorageError> {
+            Ok(())
+        }
+        fn close(&mut self) -> Result<(), StorageError> {
+            Ok(())
+        }
+    }
+
+    struct NoDb;
+    impl MessageDatabase for NoDb {
+        fn load_msg(&self, _k: &[u8]) -> Option<MessageInfo> {
+            None
+        }
+        fn store_msg(&mut self, _k: &[u8], _i: &MessageInfo) {}
+        fn remove_msg(&mut self, _k: &[u8]) {}
+    }
+
+    /// Spec for one mock message: (cleanup age secs, received age secs, delete fails).
+    type Spec = (Option<i64>, Option<i64>, bool);
+
+    #[derive(Default)]
+    struct Seen {
+        /// Number of times each id was handed to the engine.
+        handed: HashMap<usize, u32>,
+        /// Number of `delete` calls per id.
+        delete_calls: HashMap<usize, u32>,
+        deleted: BTreeSet<usize>,
+        live: usize,
+        max_live: usize,
+        batch_sizes: Vec<usize>,
+        begin_calls: u32,
+    }
+
+    struct Msg {
+        id: usize,
+        cleanup_ts: Option<i64>,
+        received: Option<i64>,
+        fail: bool,
+        seen: Rc<RefCell<Seen>>,
+    }
+
+    impl CleanupMessage for Msg {
+        fn get_field(&self, name: &str) -> Option<FieldValue> {
+            match name {
+                "SpamBayesCleanupTimestamp" => self.cleanup_ts,
+                "ReceivedTime" => self.received,
+                _ => None,
+            }
+            .map(FieldValue::Integer)
+        }
+        fn delete(&mut self) -> Result<(), MsgStoreError> {
+            *self.seen.borrow_mut().delete_calls.entry(self.id).or_insert(0) += 1;
+            if self.fail {
+                return Err(MsgStoreError::NotFound("gone".to_string()));
+            }
+            self.seen.borrow_mut().deleted.insert(self.id);
+            Ok(())
+        }
+    }
+
+    impl Drop for Msg {
+        fn drop(&mut self) {
+            self.seen.borrow_mut().live -= 1;
+        }
+    }
+
+    /// Hands out each message exactly once, in order, never re-listing items
+    /// whose delete failed (they stay in the folder but the cursor moves on).
+    struct MockBatchProvider {
+        pending: std::collections::VecDeque<(usize, Spec)>,
+        now: i64,
+        seen: Rc<RefCell<Seen>>,
+    }
+
+    impl MockBatchProvider {
+        fn new(specs: &[Spec]) -> Self {
+            Self {
+                pending: specs.iter().cloned().enumerate().collect(),
+                now: SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs() as i64),
+                seen: Rc::new(RefCell::new(Seen::default())),
+            }
+        }
+    }
+
+    impl BatchCleanupProvider for MockBatchProvider {
+        fn begin(&mut self, _folder_id: &FolderId, _cutoff: i64) -> Result<(), MsgStoreError> {
+            self.seen.borrow_mut().begin_calls += 1;
+            Ok(())
+        }
+        fn next_batch(
+            &mut self,
+            max: usize,
+        ) -> Result<Vec<Box<dyn CleanupMessage>>, MsgStoreError> {
+            let mut out: Vec<Box<dyn CleanupMessage>> = Vec::new();
+            while out.len() < max {
+                let Some((id, (c, r, fail))) = self.pending.pop_front() else { break };
+                {
+                    let mut s = self.seen.borrow_mut();
+                    *s.handed.entry(id).or_insert(0) += 1;
+                    s.live += 1;
+                    s.max_live = s.max_live.max(s.live);
+                }
+                out.push(Box::new(Msg {
+                    id,
+                    cleanup_ts: c.map(|a| self.now - a),
+                    received: r.map(|a| self.now - a),
+                    fail,
+                    seen: Rc::clone(&self.seen),
+                }));
+            }
+            self.seen.borrow_mut().batch_sizes.push(out.len());
+            Ok(out)
+        }
+    }
+
+    fn make_engine(days: u32, with_log: Option<&std::path::Path>) -> FilterEngine {
+        let config = FilterConfig {
+            spam_auto_cleanup_enabled: true,
+            spam_auto_cleanup_days: days,
+            spam_folder_id: Some(FolderId::from_ini_str("('AABB0011', 'CCDD2233')").unwrap()),
+            ..FilterConfig::default()
+        };
+        let mut e = FilterEngine::new(
+            config,
+            Arc::new(Mutex::new(Classifier::with_defaults())),
+            Arc::new(Mutex::new(Box::new(NoStorage) as Box<dyn StorageBackend>)),
+            Arc::new(Mutex::new(Box::new(NoDb) as Box<dyn MessageDatabase>)),
+            None,
+        );
+        if let Some(p) = with_log {
+            e.set_logger(Arc::new(Logger::new(p, crate::LogLevel::Info).unwrap()));
+        }
+        e
+    }
+
+    /// Run `cleanup_batch` to completion. Returns (session, ticks that returned More).
+    fn run_all(
+        engine: &FilterEngine,
+        provider: &mut MockBatchProvider,
+        max: usize,
+    ) -> (CleanupSession, usize) {
+        let mut session = CleanupSession::new();
+        let mut more = 0;
+        loop {
+            match engine.cleanup_batch(provider, &mut session, max).unwrap() {
+                BatchOutcome::More => more += 1,
+                BatchOutcome::Done => return (session, more),
+            }
+            assert!(more < 100_000, "cleanup_batch never reached Done");
+        }
+    }
+
+    /// 30-day retention: every third message expired, others recent. Offsets
+    /// by an hour so the whole-day age never straddles a second tick.
+    fn mixed_specs(n: usize) -> Vec<Spec> {
+        (0..n)
+            .map(|i| match i % 4 {
+                0 => (Some(60 * DAY + HOUR), None, false), // expired
+                1 => (Some(DAY + HOUR), None, false),      // kept
+                2 => (None, None, false),                  // skipped
+                _ => (None, Some(45 * DAY + HOUR), false), // fallback, expired
+            })
+            .collect()
+    }
+
+    // ── cleanup_batch unit tests ─────────────────────────────────────────
+
+    #[test]
+    fn cleanup_batch_respects_batch_size_and_finishes_with_done() {
+        let specs = mixed_specs(25);
+        let mut provider = MockBatchProvider::new(&specs);
+        let engine = make_engine(30, None);
+        let mut session = CleanupSession::new();
+
+        // 25 messages, B = 10: More, More, More (5 left), then Done on empty batch.
+        let mut outcomes = Vec::new();
+        loop {
+            let o = engine.cleanup_batch(&mut provider, &mut session, 10).unwrap();
+            outcomes.push(o);
+            if o == BatchOutcome::Done {
+                break;
+            }
+        }
+        assert_eq!(
+            outcomes,
+            vec![BatchOutcome::More, BatchOutcome::More, BatchOutcome::More, BatchOutcome::Done]
+        );
+        let s = provider.seen.borrow();
+        assert_eq!(s.batch_sizes, vec![10, 10, 5, 0]);
+        assert!(s.max_live <= 10, "held {} items open (limit 10)", s.max_live);
+        assert_eq!(s.live, 0, "all items released");
+        assert_eq!(s.begin_calls, 1, "begin is called once per run");
+    }
+
+    #[test]
+    fn cleanup_batch_counters_match_expectation() {
+        let specs = mixed_specs(40); // 10 each of: expired, kept, skipped, fallback-expired
+        let mut provider = MockBatchProvider::new(&specs);
+        let engine = make_engine(30, None);
+        let (session, _) = run_all(&engine, &mut provider, 7);
+        assert_eq!(session.examined, 40);
+        assert_eq!(session.deleted, 20);
+        assert_eq!(session.kept, 10);
+        assert_eq!(session.skipped, 10);
+        assert_eq!(session.failed, 0);
+        assert_eq!(
+            session.result(),
+            CleanupResult { deleted_count: 20, skipped_count: 10, error_count: 0 }
+        );
+    }
+
+    #[test]
+    fn cleanup_batch_zero_max_is_treated_as_one() {
+        let specs = mixed_specs(3);
+        let mut provider = MockBatchProvider::new(&specs);
+        let engine = make_engine(30, None);
+        let (session, _) = run_all(&engine, &mut provider, 0);
+        assert_eq!(session.examined, 3);
+        assert!(provider.seen.borrow().batch_sizes.iter().all(|&n| n <= 1));
+    }
+
+    #[test]
+    fn cleanup_batch_empty_folder_is_done_immediately() {
+        let mut provider = MockBatchProvider::new(&[]);
+        let engine = make_engine(30, None);
+        let mut session = CleanupSession::new();
+        assert_eq!(
+            engine.cleanup_batch(&mut provider, &mut session, 10).unwrap(),
+            BatchOutcome::Done
+        );
+        assert_eq!(session.examined, 0);
+    }
+
+    #[test]
+    fn cleanup_batch_delete_failure_is_counted_and_not_double_processed() {
+        let old = Some(60 * DAY + HOUR);
+        let specs: Vec<Spec> = vec![
+            (old, None, false),
+            (old, None, true), // delete fails
+            (old, None, false),
+            (old, None, true), // delete fails
+            (old, None, false),
+        ];
+        let mut provider = MockBatchProvider::new(&specs);
+        let engine = make_engine(30, None);
+        let (session, _) = run_all(&engine, &mut provider, 2);
+
+        assert_eq!(session.examined, 5);
+        assert_eq!(session.deleted, 3);
+        assert_eq!(session.failed, 2);
+
+        let s = provider.seen.borrow();
+        assert_eq!(s.deleted, BTreeSet::from([0usize, 2, 4]));
+        for id in 0..5 {
+            assert_eq!(s.handed.get(&id), Some(&1), "id {id} handed out once");
+            assert_eq!(s.delete_calls.get(&id), Some(&1), "id {id} delete attempted once");
+        }
+    }
+
+    #[test]
+    fn cleanup_batch_logs_one_summary_and_bounded_progress_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("batch.log");
+        let n = 2_500;
+        let mut provider = MockBatchProvider::new(&mixed_specs(n));
+        let engine = make_engine(30, Some(&log_path));
+        let (session, _) = run_all(&engine, &mut provider, 100);
+        assert_eq!(session.examined as usize, n);
+
+        let text = std::fs::read_to_string(&log_path).unwrap();
+        let summaries = text.lines().filter(|l| l.contains("cleanup: complete")).count();
+        let progress = text.lines().filter(|l| l.contains("cleanup: progress")).count();
+        assert_eq!(summaries, 1, "exactly one summary line:\n{text}");
+        assert_eq!(progress, 2, "one progress line per 1,000 examined (1000, 2000):\n{text}");
+        assert!(
+            text.lines().filter(|l| l.contains("cleanup:")).count() == 3,
+            "no per-message cleanup lines:\n{text}"
+        );
+    }
+
+    #[test]
+    fn cleanup_batch_disabled_is_done_without_touching_provider() {
+        let mut provider = MockBatchProvider::new(&mixed_specs(5));
+        let mut engine = make_engine(30, None);
+        engine.config.spam_auto_cleanup_enabled = false;
+        let mut session = CleanupSession::new();
+        assert_eq!(
+            engine.cleanup_batch(&mut provider, &mut session, 10).unwrap(),
+            BatchOutcome::Done
+        );
+        assert_eq!(provider.seen.borrow().begin_calls, 0);
+    }
+
+    #[test]
+    fn cleanup_batch_unconfigured_folder_errors() {
+        let mut provider = MockBatchProvider::new(&mixed_specs(5));
+        let mut engine = make_engine(30, None);
+        engine.config.spam_folder_id = None;
+        let mut session = CleanupSession::new();
+        let r = engine.cleanup_batch(&mut provider, &mut session, 10);
+        assert!(matches!(r, Err(FilterError::DestinationFolderUnavailable(_))));
+    }
+
+    // ── Property tests ───────────────────────────────────────────────────
+
+    /// Ages in whole hours offset by 30 minutes so the integer day never
+    /// straddles a second tick between mock creation and evaluation.
+    fn age_strategy() -> impl Strategy<Value = Option<i64>> {
+        prop::option::of((0i64..120, 0i64..24).prop_map(|(d, h)| d * DAY + h * HOUR + HOUR / 2))
+    }
+
+    fn spec_strategy() -> impl Strategy<Value = Spec> {
+        (age_strategy(), age_strategy(), prop::bool::weighted(0.15))
+    }
+
+    /// Reference path: `cleanup_old_spam` over the same specs.
+    fn baseline_deleted(specs: &[Spec], days: u32) -> (BTreeSet<usize>, CleanupResult) {
+        struct OldProvider {
+            msgs: RefCell<Option<Vec<Box<dyn CleanupMessage>>>>,
+        }
+        impl CleanupProvider for OldProvider {
+            fn get_spam_folder_messages(
+                &self,
+                _f: &FolderId,
+            ) -> Result<Vec<Box<dyn CleanupMessage>>, MsgStoreError> {
+                Ok(self.msgs.borrow_mut().take().unwrap_or_default())
+            }
+        }
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs() as i64);
+        let seen = Rc::new(RefCell::new(Seen::default()));
+        let msgs: Vec<Box<dyn CleanupMessage>> = specs
+            .iter()
+            .enumerate()
+            .map(|(id, (c, r, fail))| {
+                seen.borrow_mut().live += 1;
+                Box::new(Msg {
+                    id,
+                    cleanup_ts: c.map(|a| now - a),
+                    received: r.map(|a| now - a),
+                    fail: *fail,
+                    seen: Rc::clone(&seen),
+                }) as Box<dyn CleanupMessage>
+            })
+            .collect();
+        let mut provider = OldProvider { msgs: RefCell::new(Some(msgs)) };
+        let result = make_engine(days, None).cleanup_old_spam(&mut provider).unwrap();
+        let deleted = seen.borrow().deleted.clone();
+        (deleted, result)
+    }
+
+    proptest! {
+        /// **Property: batched path equals the unbatched path.** For any
+        /// batch size B >= 1 the batched run deletes the same set, with the
+        /// same counts, as `cleanup_old_spam`.
+        ///
+        /// **Validates: Requirements 2.2, 2.3, 3.1, 3.2, 3.3**
+        #[test]
+        fn prop_batched_deletes_same_set_as_cleanup_old_spam(
+            specs in prop::collection::vec(spec_strategy(), 0..120),
+            days in 0u32..=90,
+            b in 1usize..=40,
+        ) {
+            let (expected_set, expected) = baseline_deleted(&specs, days);
+
+            let mut provider = MockBatchProvider::new(&specs);
+            let (session, _) = run_all(&make_engine(days, None), &mut provider, b);
+            let seen = provider.seen.borrow();
+
+            prop_assert_eq!(&seen.deleted, &expected_set);
+            prop_assert_eq!(session.result(), expected);
+            prop_assert!(seen.max_live <= b);
+            prop_assert_eq!(seen.live, 0);
+        }
+
+        /// **Property: pre-filter equivalence.** When `cleanup_ts >=
+        /// received_time` (the cleanup timestamp is written at or after
+        /// receipt, so its age is no larger), dropping messages whose
+        /// `received` is newer than the cutoff first does not change the
+        /// deleted set.
+        ///
+        /// **Validates: Requirements 2.2, 3.1, 3.2**
+        #[test]
+        fn prop_prefilter_equals_unfiltered_when_cleanup_ts_ge_received(
+            raw in prop::collection::vec(
+                // (received age, extra delay between receipt and cleanup stamp, has_cleanup_ts)
+                ((0i64..120, 0i64..24), (0i64..30, 0i64..24), any::<bool>()),
+                0..120,
+            ),
+            days in 0u32..=90,
+            b in 1usize..=40,
+        ) {
+            // Build specs where cleanup age <= received age (cleanup_ts >= received_time).
+            let specs: Vec<Spec> = raw
+                .iter()
+                .map(|((rd, rh), (dd, dh), has_ts)| {
+                    let received_age = rd * DAY + rh * HOUR + HOUR / 2;
+                    let delay = (dd * DAY + dh * HOUR).min(received_age - HOUR / 2);
+                    let cleanup_age = received_age - delay;
+                    (has_ts.then_some(cleanup_age), Some(received_age), false)
+                })
+                .collect();
+
+            // Unfiltered run.
+            let mut full = MockBatchProvider::new(&specs);
+            let (_, _) = run_all(&make_engine(days, None), &mut full, b);
+            let full_deleted = full.seen.borrow().deleted.clone();
+
+            // Pre-filtered run: keep only messages with received <= cutoff,
+            // i.e. received age in whole days >= days. Remember original ids.
+            let keep: Vec<usize> = specs
+                .iter()
+                .enumerate()
+                .filter(|(_, (_, r, _))| r.is_some_and(|a| a / DAY >= i64::from(days)))
+                .map(|(i, _)| i)
+                .collect();
+            let filtered_specs: Vec<Spec> = keep.iter().map(|&i| specs[i].clone()).collect();
+            let mut pre = MockBatchProvider::new(&filtered_specs);
+            let (_, _) = run_all(&make_engine(days, None), &mut pre, b);
+            let pre_deleted: BTreeSet<usize> =
+                pre.seen.borrow().deleted.iter().map(|&i| keep[i]).collect();
+
+            prop_assert_eq!(pre_deleted, full_deleted);
+        }
+
+        /// **Property: accounting.** Every message is examined exactly once
+        /// and `examined = deleted + kept + skipped + failed`, for any batch
+        /// size and any delete-failure pattern.
+        ///
+        /// **Validates: Requirements 2.2, 2.3, 2.4, 3.1**
+        #[test]
+        fn prop_every_message_examined_once_and_counters_add_up(
+            specs in prop::collection::vec(spec_strategy(), 0..150),
+            days in 0u32..=90,
+            b in 1usize..=50,
+        ) {
+            let mut provider = MockBatchProvider::new(&specs);
+            let (session, _) = run_all(&make_engine(days, None), &mut provider, b);
+            let seen = provider.seen.borrow();
+
+            prop_assert_eq!(session.examined as usize, specs.len());
+            prop_assert_eq!(
+                session.examined,
+                session.deleted + session.kept + session.skipped + session.failed
+            );
+            for id in 0..specs.len() {
+                prop_assert_eq!(seen.handed.get(&id).copied(), Some(1));
+                prop_assert!(seen.delete_calls.get(&id).copied().unwrap_or(0) <= 1);
+            }
+            prop_assert_eq!(seen.deleted.len() as u32, session.deleted);
         }
     }
 }

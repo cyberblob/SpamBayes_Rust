@@ -572,8 +572,7 @@ impl Message {
                 },
                 FieldValue::Float(f) => {
                     let bytes = f.to_le_bytes();
-                    let mut raw = [0u8; 16];
-                    raw[..8].copy_from_slice(&bytes);
+                    let raw = bytes;
                     SPropValue {
                         ul_prop_tag: prop_tag,
                         dw_align_pad: 0,

@@ -27,6 +27,7 @@ use spambayes_mapi::{MsgStoreError, MapiSessionImpl, MessageStoreOps};
 use spambayes_storage::{MessageDatabase, StorageBackend};
 
 use crate::filter::Progress;
+#[cfg(feature = "gui")]
 use crate::gui::tabs::training::{TrainingExecutor, TrainingResult};
 use crate::logger::Logger;
 use crate::statistics::StatisticsManager;
@@ -268,6 +269,18 @@ impl TrainingExecutorBridge {
     }
 }
 
+/// Counts returned by [`TrainingExecutorBridge::run_batch`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct BatchOutcome {
+    /// Total number of messages processed (including skipped).
+    pub total_processed: u32,
+    /// Number of messages newly trained or retrained.
+    pub new_entries: u32,
+    /// Number of messages that failed to process.
+    pub errors: u32,
+}
+
+#[cfg(feature = "gui")]
 impl TrainingExecutor for TrainingExecutorBridge {
     fn train_batch(
         &self,
@@ -278,6 +291,40 @@ impl TrainingExecutor for TrainingExecutorBridge {
         progress_reporter: Box<dyn Fn(&str, u32, u32) + Send>,
         is_cancelled: Arc<AtomicBool>,
     ) -> Result<TrainingResult, String> {
+        let r = self.run_batch(
+            ham_folder_ids,
+            spam_folder_ids,
+            rescore,
+            rebuild,
+            progress_reporter,
+            is_cancelled,
+        )?;
+        Ok(TrainingResult {
+            total_processed: r.total_processed,
+            new_entries: r.new_entries,
+            errors: r.errors,
+        })
+    }
+}
+
+impl TrainingExecutorBridge {
+    /// Run batch training (or a rebuild) on the calling thread.
+    ///
+    /// Initializes COM and opens a MAPI session on this thread, so the
+    /// process must have MAPI of its own bitness (true inside Outlook).
+    ///
+    /// # Errors
+    ///
+    /// Returns a description if COM/MAPI setup, training, or saving fails.
+    pub fn run_batch(
+        &self,
+        ham_folder_ids: Vec<FolderId>,
+        spam_folder_ids: Vec<FolderId>,
+        rescore: bool,
+        rebuild: bool,
+        progress_reporter: Box<dyn Fn(&str, u32, u32) + Send>,
+        is_cancelled: Arc<AtomicBool>,
+    ) -> Result<BatchOutcome, String> {
         // Initialize COM on this background thread (required for MAPI).
         unsafe {
             windows::Win32::System::Com::CoInitializeEx(
@@ -339,7 +386,7 @@ impl TrainingExecutor for TrainingExecutorBridge {
             // Log off MAPI.
             session.logoff();
 
-            return Ok(TrainingResult {
+            return Ok(BatchOutcome {
                 total_processed: result.total_processed,
                 new_entries: result.new_entries,
                 errors: result.errors,
@@ -358,7 +405,7 @@ impl TrainingExecutor for TrainingExecutorBridge {
         // Log off MAPI.
         session.logoff();
 
-        Ok(TrainingResult {
+        Ok(BatchOutcome {
             total_processed: result.total_processed,
             new_entries: result.new_entries,
             errors: result.errors,

@@ -30,6 +30,7 @@
 //! provided in separate modules.
 
 pub mod dbm;
+pub mod dumbdbm;
 pub mod message_db;
 pub mod migration;
 pub mod pickle;
@@ -39,7 +40,10 @@ pub mod traits;
 // Re-export core storage types for convenient access.
 pub use dbm::MmapDbmBackend;
 pub use message_db::MmapMessageDb;
-pub use migration::{migrate_databases, try_migrate_classifier, MigrationResult};
+pub use migration::{
+    detect_python_classifier_db_in, migrate_databases, migrate_databases_from_dirs,
+    try_migrate_classifier, MigrationResult,
+};
 pub use pickle::PickleImporter;
 pub use traits::{
     ClassifierState, MessageDatabase, MessageInfo, StorageBackend, WordChange,

@@ -66,8 +66,17 @@ pub struct VARIANT {
     _reserved1: u16,
     _reserved2: u16,
     _reserved3: u16,
-    pub data: [u8; 16], // Union data (largest member: 8 bytes + padding)
+    /// Union data: 8 bytes on x86, 16 on x64 (BRECORD is two pointers).
+    /// Must not be oversized: multi-argument calls pass an array of these.
+    pub data: [u8; VARIANT_DATA_LEN],
 }
+
+/// Size of the VARIANT value union for the current target.
+pub const VARIANT_DATA_LEN: usize = 2 * std::mem::size_of::<usize>();
+
+const _: () = assert!(
+    std::mem::size_of::<VARIANT>() == if cfg!(target_pointer_width = "64") { 24 } else { 16 }
+);
 
 impl Default for VARIANT {
     fn default() -> Self {
@@ -76,7 +85,7 @@ impl Default for VARIANT {
             _reserved1: 0,
             _reserved2: 0,
             _reserved3: 0,
-            data: [0u8; 16],
+            data: [0u8; VARIANT_DATA_LEN],
         }
     }
 }

@@ -366,6 +366,31 @@ impl MessageStoreOps {
         }
     }
 
+    /// Open a folder by entry ID and return the raw `IMAPIFolder` pointer
+    /// with modify access.
+    ///
+    /// Used by the spam-cleanup worker, which hands the pointer to
+    /// [`crate::cleanup_table::ContentsTable::open`] (which takes ownership
+    /// of one reference).
+    ///
+    /// # Errors
+    ///
+    /// Returns a mapped `MsgStoreError` when the folder cannot be opened.
+    ///
+    /// # Safety
+    ///
+    /// The returned pointer must be released by the caller (or passed to an
+    /// API that takes ownership). It must stay on the calling thread.
+    pub fn open_folder_raw(&self, folder_eid: &[u8]) -> Result<*mut c_void, MsgStoreError> {
+        if self.store_ptr.is_null() {
+            return Err(MsgStoreError::Mapi {
+                hr: -1,
+                message: "Store pointer is null".to_string(),
+            });
+        }
+        unsafe { self.open_entry_raw(folder_eid, MAPI_MODIFY | MAPI_DEFERRED_ERRORS) }
+    }
+
     // ─── Internal Helper Methods ─────────────────────────────────────────
 
     /// Open a MAPI entry (folder or message) by its entry ID.
@@ -780,15 +805,26 @@ impl MessageStoreOps {
         let table_obj = table_ptr.cast::<IMAPITableObj>();
         let table_vtbl = &*(*table_obj).vtbl;
 
-        // Set columns: entry ID, store entry ID, display name
+        // Set columns: entry ID, store entry ID, display name, long-term entry ID.
+        //
+        // On Exchange / Outlook.com stores the hierarchy table's PR_ENTRYID
+        // can be a short-term ID (flags byte 0xEF) that is only valid for the
+        // current MAPI session. Saving it in the config makes the folder
+        // unresolvable after Outlook restarts (0 folder hooks, no filtering).
+        // PR_LONGTERM_ENTRYID_FROM_TABLE returns the permanent ID instead.
         #[repr(C)]
-        struct PropTagArray3 {
+        struct PropTagArray4 {
             c_values: u32,
-            tags: [u32; 3],
+            tags: [u32; 4],
         }
-        let columns = PropTagArray3 {
-            c_values: 3,
-            tags: [PR_ENTRYID, PR_STORE_ENTRYID, PR_DISPLAY_NAME_W],
+        let columns = PropTagArray4 {
+            c_values: 4,
+            tags: [
+                PR_ENTRYID,
+                PR_STORE_ENTRYID,
+                PR_DISPLAY_NAME_W,
+                PR_LONGTERM_ENTRYID_FROM_TABLE,
+            ],
         };
 
         let hr = (table_vtbl.set_columns)(
@@ -827,9 +863,20 @@ impl MessageStoreOps {
             }
 
             let props = row.lp_props;
-            let sub_eid = read_binary_prop(props.add(0));
+            let table_eid = read_binary_prop(props.add(0));
             let _sub_store_eid = read_binary_prop(props.add(1));
             let sub_name = read_display_name(props.add(2));
+
+            // Prefer the long-term ID. Only read column 3 as binary if the
+            // provider actually returned it (otherwise it is PT_ERROR).
+            let longterm_eid = if row.c_values >= 4
+                && (*props.add(3)).ul_prop_tag == PR_LONGTERM_ENTRYID_FROM_TABLE
+            {
+                read_binary_prop(props.add(3))
+            } else {
+                Vec::new()
+            };
+            let sub_eid = if longterm_eid.is_empty() { table_eid } else { longterm_eid };
 
             if sub_eid.is_empty() {
                 continue;
@@ -858,6 +905,10 @@ impl MessageStoreOps {
 fn hex_encode(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
+
+/// `PR_LONGTERM_ENTRYID_FROM_TABLE` — permanent entry ID of a table row
+/// (PT_BINARY). Table `PR_ENTRYID` values may be short-term.
+const PR_LONGTERM_ENTRYID_FROM_TABLE: u32 = 0x6670_0102;
 
 /// `MAPI_UNICODE` flag — request Unicode string properties.
 const MAPI_UNICODE_FLAG: u32 = 0x80000000;

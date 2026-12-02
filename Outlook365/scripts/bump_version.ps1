@@ -116,6 +116,16 @@ try {
     $manifestRs = "crates\spambayes-addin\src\version_manifest.rs"
     if (Test-Path $manifestRs) {
         $content = Get-Content $manifestRs -Raw
+        # Only rewrite the doc comments ABOVE the test module. The unit tests use a
+        # fixed fixture version and assert on it; rewriting their JSON while leaving
+        # the assertions alone breaks the tests on every bump.
+        $testIdx = $content.IndexOf("#[cfg(test)]")
+        if ($testIdx -ge 0) {
+            $testPart = $content.Substring($testIdx)
+            $content = $content.Substring(0, $testIdx)
+        } else {
+            $testPart = ""
+        }
         # Update example JSON version field: "version": "X.Y.Z-pre.N"
         $content = $content -replace '("version":\s*")\d+\.\d+\.\d+[^"]*(")', "`${1}$Version`${2}"
         # Update installer_url version in the example (download/vX.Y.Z-pre.N/)
@@ -125,6 +135,7 @@ try {
         $content = $content -replace 'SpamBayes_Outlook_Setup_[^"]+\.exe', "SpamBayes_Outlook_Setup_$Pep440Version.exe"
         # Update doc comment "e.g." references
         $content = $content -replace '(e\.g\.,\s*")\d+\.\d+\.\d+-alpha\.\d+(")', "`${1}$Version`${2}"
+        $content = $content + $testPart
         Set-Content $manifestRs $content -NoNewline
         Write-Host "  [OK] $manifestRs -> $Version" -ForegroundColor Green
     }

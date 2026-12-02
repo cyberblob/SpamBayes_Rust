@@ -20,7 +20,7 @@ use spambayes_config::AppConfig;
 use super::manager_window::ManagerWindow;
 use super::message_boxes::{MsgBoxKind, MsgBoxResult};
 use super::wizard_window::{WizardResult, WizardWindow};
-use super::folder_browser::{FolderNode, FolderProvider, NullFolderProvider};
+use super::folder_browser::{FolderNode, FolderProvider};
 use crate::manager_dlg::ManagerState;
 use crate::statistics::StatisticsManager;
 use crate::wizard::ConfigWizard;
@@ -210,7 +210,7 @@ impl GtkRuntime {
                             Some(tree) => std::rc::Rc::new(
                                 super::mapi_folder_provider::MapiFolderProvider::from_tree(tree),
                             ),
-                            None => std::rc::Rc::new(NullFolderProvider),
+                            None => std::rc::Rc::new(super::folder_browser::UnavailableFolderProvider),
                         };
                         let manager = ManagerWindow::new(&state, &stats, &config, folder_provider, statistics_manager);
 
@@ -252,7 +252,7 @@ impl GtkRuntime {
                             Some(tree) => std::rc::Rc::new(
                                 super::mapi_folder_provider::MapiFolderProvider::from_tree(tree),
                             ),
-                            None => std::rc::Rc::new(NullFolderProvider),
+                            None => std::rc::Rc::new(super::folder_browser::UnavailableFolderProvider),
                         };
                         let dialog = super::filter_now_dialog::FilterNowDialog::new(
                             &config,

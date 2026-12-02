@@ -647,7 +647,7 @@ impl ConfigWizard {
         match msg {
             WM_INITDIALOG => {
                 // Store the wizard pointer in window user data for later retrieval.
-                SetWindowLongPtrW(hwnd, GWLP_USERDATA, _lparam.0);
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, _lparam.0 as _);
 
                 // Create tooltip manager and register wizard tooltips.
                 let instance = GetModuleHandleW(None).unwrap_or_default();

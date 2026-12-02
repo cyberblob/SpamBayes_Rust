@@ -102,8 +102,17 @@ union PropValueUnion {
     lpszA: *mut u8,  // PT_STRING8
     lpszW: *mut u16, // PT_UNICODE
     bin: SBinary, // PT_BINARY
-    raw: [u8; 16], // Ensure union is large enough
+    li: i64,      // PT_I8 / PT_SYSTIME / PT_DOUBLE: forces 8-byte size and alignment
+    // Must not exceed the largest real member: MAPI's union is 8 bytes on
+    // x86 and 16 on x64 (SBinary). Oversizing it breaks `props.add(n)`
+    // indexing into SPropValue arrays on 32-bit Outlook.
+    raw: [u8; 8],
 }
+
+// SPropValue must match MAPI's layout exactly: 24 bytes on x64, 16 on x86.
+const _: () = assert!(
+    std::mem::size_of::<SPropValue>() == if cfg!(target_pointer_width = "64") { 24 } else { 16 }
+);
 
 /// A row from a MAPI table (`SRow`) — array of property values.
 #[repr(C)]
