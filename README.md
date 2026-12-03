@@ -1,6 +1,6 @@
 # SpamBayes Outlook Add-in (Rust)
 
-A native Rust implementation of the SpamBayes Outlook COM add-in. This is a ground-up rewrite of the original Python SpamBayes Outlook2000 plugin, compiled to a standalone 64-bit DLL that loads directly into Microsoft Outlook without requiring a Python runtime.
+A native Rust implementation of the SpamBayes Outlook COM add-in. This is a ground-up rewrite of the original Python SpamBayes Outlook2000 plugin, compiled to standalone 64-bit and 32-bit DLLs that load directly into Microsoft Outlook without requiring a Python runtime.
 
 **Version:** 0.3.0-alpha.11
 
@@ -8,7 +8,7 @@ A native Rust implementation of the SpamBayes Outlook COM add-in. This is a grou
 
 SpamBayes uses a Bayesian statistical classifier to sort email into ham (good), spam, or unsure. This Rust version provides:
 
-- **Native 64-bit COM add-in** — loads as an in-process DLL, no Python or runtime dependencies
+- **Native 64-bit and 32-bit COM add-in** — loads as an in-process DLL, no Python or runtime dependencies. The installer registers the DLL that matches your Outlook bitness
 - **Real-time folder monitoring** — watches configured folders via Outlook's `Items.ItemAdd` COM events
 - **Timer-based batching** — configurable start delay + interval to batch rapid message arrivals
 - **Automatic scoring and filtering** — classifies messages and moves them to configured spam/unsure folders
@@ -21,9 +21,11 @@ SpamBayes uses a Bayesian statistical classifier to sort email into ham (good), 
 - **Session and lifetime statistics** — counters persisted to JSON across restarts
 - **Configuration wizard** — 6-page first-run setup for folder selection and thresholds
 - **Training data export** — export to Ham/Spam bucket directories
-- **Spam auto-cleanup** — delete old spam based on configurable retention period
-- **Configuration migration** — reads existing Python SpamBayes INI files and classifier database
-- **Zero-dependency installer** — InnoSetup-based, single-file setup
+- **Spam auto-cleanup** — delete old spam based on configurable retention period; runs on a background MAPI worker thread so Outlook's UI stays responsive
+- **Training from the Manager** — batch training runs inside Outlook through a file-based handoff (`train_request.json` / `train_status.json`), so the live classifier stays current and 32-bit Outlook is supported
+- **Move from Python SpamBayes** — `spambayes_migrate.exe` imports Python settings and the classifier database, unregisters the Python add-in, and can roll back
+- **Update check** — periodically compares the installed version with a published manifest and tells you when a newer release exists
+- **Single-file installer** — InnoSetup-based, with Outlook-running detection and optional Python migration
 
 ## Architecture
 
@@ -33,7 +35,7 @@ The project is organized as a Cargo workspace with five crates:
 Outlook365/
 ├── Cargo.toml                  # Workspace manifest (5 member crates)
 ├── Cargo.lock                  # Locked dependency versions
-├── build_all.bat               # Build + deploy + installer script
+├── build_all.bat               # Build (x64 + x86) + deploy + GTK4 bundle + installer
 ├── .cargo/config.toml          # Static CRT linking, default x86_64 target
 │
 ├── crates/
@@ -41,13 +43,16 @@ Outlook365/
 │   ├── spambayes-config/       # INI parsing, config chain, migration, profiles
 │   ├── spambayes-storage/      # Database persistence (mmap-backed dbm)
 │   ├── spambayes-mapi/         # MAPI session, message store, folder access
-│   └── spambayes-addin/        # COM DLL + Manager GUI + Clues viewer
+│   └── spambayes-addin/        # COM DLL + Manager GUI + Clues viewer + migration tool
 │
 ├── gtk4-bundle/                # GTK4 runtime DLLs bundled for installer
 ├── installer/
-│   ├── spambayes_outlook.iss   # InnoSetup script (64-bit only)
+│   ├── spambayes_outlook.iss   # InnoSetup script (x64 + x86 DLLs)
+│   ├── install.bat, uninstall.bat  # Manual (non-Inno) install and removal
+│   ├── version_manifest.json   # Update-check manifest
+│   ├── README.md               # Installer documentation
 │   └── output/                 # Built installer EXE
-├── scripts/                    # Build helper scripts (GTK4 bundling, etc.)
+├── scripts/                    # bundle_gtk4.ps1, bump_version.ps1
 └── tests/                      # Integration tests
 ```
 
@@ -71,17 +76,17 @@ spambayes-addin      (COM DLL — the final artifact Outlook loads)
 |-------|---------|
 | `spambayes-core` | Bayesian classifier (Robinson-method, chi-squared combining), RFC 2822 MIME tokenizer. Platform-independent. |
 | `spambayes-config` | INI file parsing, `AppConfig` structs, `FolderId` types, layered config chain, Python config migration. |
-| `spambayes-storage` | Mmap-backed token database, message metadata DB, Python pickle import, atomic file writes. |
-| `spambayes-mapi` | Windows MAPI session management, message store operations, folder enumeration, retry logic. |
-| `spambayes-addin` | COM add-in entry point, ribbon UI, toolbar, folder event sinks, filter engine, training engine, timer state machine, notification manager, statistics, GTK4 Manager GUI, Show Clues viewer. |
+| `spambayes-storage` | Mmap-backed token database, message metadata DB, Python pickle and dumbdbm import, atomic file writes. |
+| `spambayes-mapi` | Windows MAPI session management, message store operations, folder enumeration, retry logic, restricted contents-table queries used by spam cleanup. |
+| `spambayes-addin` | COM add-in entry point, ribbon UI, toolbar, folder event sinks, filter engine, training engine, timer state machine, notification manager, statistics, cleanup worker, sync detection, update checker, training IPC, GTK4 Manager GUI, Show Clues viewer, `spambayes_migrate` tool. |
 
 ## Building
 
 ### Prerequisites
 
-- Rust toolchain (stable, latest) with the 64-bit MSVC target:
+- Rust toolchain (stable, latest) with both MSVC targets (`build_all.bat` always builds the x86 DLL):
   ```
-  rustup target add x86_64-pc-windows-msvc
+  rustup target add x86_64-pc-windows-msvc i686-pc-windows-msvc
   ```
 - Visual Studio Build Tools 2019+ (MSVC linker + Windows SDK)
 - MSYS2 with GTK4 dev libraries (ucrt64 — for Manager GUI)
@@ -92,17 +97,18 @@ spambayes-addin      (COM DLL — the final artifact Outlook loads)
 ```cmd
 # From the Outlook365/ directory:
 
-# Full pipeline: build DLL + Manager + Clues, deploy, bundle GTK4, build installer
+# Full pipeline: build x64 + x86 DLLs, Manager, Clues, migrate; deploy; bundle GTK4; build installer
 build_all.bat
 
 # Build without deploying to install directory
 build_all.bat --no-deploy
 
-# Build DLL only (no GUI features)
+# Build the DLLs only (no GUI features)
 cargo build --release --target x86_64-pc-windows-msvc --lib
+cargo build --release --target i686-pc-windows-msvc --lib
 
-# Build Manager GUI + Clues viewer
-cargo build --release --target x86_64-pc-windows-msvc --bin spambayes_manager --bin spambayes_clues --features gui
+# Build Manager GUI + Clues viewer + migration tool (64-bit only)
+cargo build --release --target x86_64-pc-windows-msvc --bin spambayes_manager --bin spambayes_clues --bin spambayes_migrate --features gui
 
 # Run unit tests
 cargo test --target x86_64-pc-windows-msvc
@@ -114,9 +120,11 @@ cargo test --target x86_64-pc-windows-msvc
 ### Build Output
 
 ```
-target/x86_64-pc-windows-msvc/release/spambayes_addin.dll     # COM DLL (loaded by Outlook)
+target/x86_64-pc-windows-msvc/release/spambayes_addin.dll     # COM DLL for 64-bit Outlook
+target/i686-pc-windows-msvc/release/spambayes_addin.dll       # COM DLL for 32-bit Outlook
 target/x86_64-pc-windows-msvc/release/spambayes_manager.exe   # GTK4 Manager GUI
 target/x86_64-pc-windows-msvc/release/spambayes_clues.exe     # Show Clues viewer
+target/x86_64-pc-windows-msvc/release/spambayes_migrate.exe   # Python migration / rollback
 installer/output/SpamBayes_Outlook_Setup_0.3.0a11.exe           # Installer
 ```
 
@@ -131,7 +139,7 @@ installer/output/SpamBayes_Outlook_Setup_0.3.0a11.exe           # Installer
 | `indexmap` | 2 | Ordered hash maps for config |
 | `gtk4` | 0.9 | GTK4 Rust bindings (Manager GUI, feature-gated) |
 | `serde` + `serde_json` | 1 | JSON serialization for statistics |
-| `ureq` | 2 | HTTP client for version checking |
+| `ureq` | 2 | HTTP client for the update check |
 | `crossbeam-channel` | 0.5 | Thread-safe message passing |
 | `proptest` | 1 | Property-based testing (dev only) |
 | `criterion` | 0.5 | Benchmarking (dev only) |
@@ -141,24 +149,25 @@ installer/output/SpamBayes_Outlook_Setup_0.3.0a11.exe           # Installer
 ### Via Installer (Recommended)
 
 Run `SpamBayes_Outlook_Setup_0.3.0a11.exe` as Administrator. The installer will:
-1. Install the DLL, Manager, and Clues viewer to `C:\Program Files\SpamBayes\`
-2. Bundle GTK4 runtime DLLs alongside the executables
-3. Register the COM add-in via `regsvr32` (64-bit)
-4. Create Start Menu shortcuts for the Manager
-5. Outlook will load SpamBayes on next startup
+1. Require Outlook to be closed (checks the Outlook mutex and the `OUTLOOK.EXE` process)
+2. Detect Outlook bitness, then install and register the matching DLL (`spambayes_addin.dll` for 64-bit, `spambayes_addin_x86.dll` for 32-bit). If bitness cannot be detected, both are registered
+3. Install the Manager, Clues viewer, migration tool, and GTK4 runtime to `C:\Program Files\SpamBayes\`
+4. If Python SpamBayes is found, offer to import its settings and training data
+5. Create Start Menu shortcuts (Manager, Uninstall, and Roll back to Python SpamBayes when applicable)
+6. Outlook will load SpamBayes on next startup
 
-The installer requires 64-bit Outlook and Windows 10 or later.
+The installer requires Windows 10 or later (64-bit) and 32-bit or 64-bit Outlook. The Manager and Clues viewer are always 64-bit. See `Outlook365/installer/README.md` for details.
 
 ### Manual Registration
 
 ```cmd
+REM 64-bit Outlook
 regsvr32 "C:\Program Files\SpamBayes\spambayes_addin.dll"
+REM 32-bit Outlook
+C:\Windows\SysWOW64\regsvr32.exe "C:\Program Files\SpamBayes\spambayes_addin_x86.dll"
 ```
 
-To unregister:
-```cmd
-regsvr32 /u "C:\Program Files\SpamBayes\spambayes_addin.dll"
-```
+To unregister, add `/u` to the same command.
 
 ## Configuration
 
@@ -294,26 +303,29 @@ Example log output:
 - **Static CRT linking**: No runtime DLL dependencies (self-contained binary)
 - **Memory safety**: Rust ownership model prevents buffer overflows and use-after-free
 - **COM safety**: Unsafe blocks are confined to COM vtable implementations with documented invariants
-- **No network access**: The add-in processes email locally; no data is sent externally
+- **Local processing**: Email is classified locally and never sent anywhere. The only network request is the update check, which downloads a small version manifest and sends no mail data
 
 ## Migration from Python SpamBayes
 
-The Rust add-in automatically detects and migrates from the Python version:
-- **Configuration** — reads Python-format INI from `%APPDATA%\SpamBayes\`, converts to Rust format in `%LOCALAPPDATA%\SpamBayes\`
-- **Classifier database** — imports token counts from existing Python pickle/dbm databases
-- **Message database** — loads per-message classification history
+The installer detects Python SpamBayes and offers to run `spambayes_migrate.exe`:
+- **Configuration** — copies the Python INI from `%APPDATA%\SpamBayes\` (or `C:\spambayes`) to `%LOCALAPPDATA%\SpamBayes\default.ini`
+- **Classifier database** — converts the Python dumbdbm (`.db.dir/.dat`) or pickle (`.pck`) database to `spambayes.db`
+- **Python add-in** — unregistered so only one SpamBayes filters mail
+- **Backup and rollback** — everything replaced is saved under `%LOCALAPPDATA%\SpamBayes\migration_backup\`. Use the Start Menu shortcut or `spambayes_migrate rollback` to undo
+
+Per-message history is not imported. The tool can also be run by hand: `spambayes_migrate detect | migrate | list | rollback`.
 
 ## Compatibility
 
-- **Outlook**: Microsoft 365, 2021, 2019, 2016 (64-bit only)
+- **Outlook**: Microsoft 365, 2021, 2019, 2016 (64-bit and 32-bit)
 - **Windows**: 10, 11 (64-bit)
 - **Account types**: Exchange, Outlook.com/Hotmail, IMAP
 
 ## Project Status
 
 This is an active development project (alpha). Current stats:
-- 5 workspace crates, 44 source files
-- 400+ unit tests across all crates
+- 5 workspace crates, 80+ Rust source files
+- 750+ unit and property tests across all crates
 - 53 implemented features (see `Outlook365/docs/RUST_ADDIN_STATS.md`)
 
 ## Author

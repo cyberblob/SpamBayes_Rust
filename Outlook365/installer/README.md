@@ -3,33 +3,32 @@
 ## Prerequisites
 
 - MSYS2 with GTK4 installed: `pacman -S mingw-w64-ucrt-x86_64-gtk4`
-- Rust toolchain with `x86_64-pc-windows-msvc` target
-- 64-bit Outlook (Microsoft 365 / Office 2019+)
+- Rust toolchain with the `x86_64-pc-windows-msvc` and `i686-pc-windows-msvc` targets
+- Outlook 2016 or later, 32-bit or 64-bit (Microsoft 365, 2019, 2021)
+- Inno Setup 6 (only for the distributable installer)
 
 ## Quick Build + Install
 
 ```cmd
 cd Outlook365
 
-REM 1. Build the DLL (64-bit by default)
+REM Build both DLLs, Manager, Clues and migrate tool; deploy to
+REM C:\Program Files\SpamBayes; bundle GTK4 if missing; build the installer.
+REM Run as administrator for the deploy step.
 build_all.bat
 
-REM 2. Bundle GTK4 runtime DLLs
-powershell -ExecutionPolicy Bypass -File scripts\bundle_gtk4.ps1
-
-REM 3. Install (right-click → Run as administrator)
+REM Or install an already built tree by hand (right-click -> Run as administrator)
 installer\install.bat
 ```
 
 ## Build Options
 
 ```cmd
-build_all.bat            # 64-bit only (default, recommended)
-build_all.bat --both     # Both 32-bit and 64-bit (requires mingw32 GTK4)
-build_all.bat --x86      # 32-bit only (requires mingw32 GTK4)
+build_all.bat              # build, deploy, bundle GTK4, build installer
+build_all.bat --no-deploy  # build and build the installer; skip the deploy step
 ```
 
-The 32-bit build requires `mingw-w64-i686-gtk4` installed in MSYS2. Since Microsoft 365 defaults to 64-bit Outlook, the 32-bit target is only needed for legacy installations.
+`build_all.bat` always builds the 64-bit DLL, the 32-bit DLL, and the 64-bit GUI tools. The Manager and Clues viewer are 64-bit only and shared by both DLLs, so no 32-bit GTK4 is needed. If `gtk4-bundle\x64\libgtk-4-1.dll` is missing, it runs `scripts\bundle_gtk4.ps1 -X64Only` first. If Inno Setup is not at `C:\Program Files (x86)\Inno Setup 6\ISCC.exe`, the installer step is skipped.
 
 ## Quick Uninstall
 
@@ -40,23 +39,25 @@ Right-click `uninstall.bat` → **Run as administrator** (also available at `C:\
 For a proper Windows Setup wizard with Add/Remove Programs integration:
 
 1. Install [Inno Setup 6](https://jrsoftware.org/isinfo.php)
-2. Build the DLL: `build_all.bat`
-3. Bundle GTK4: `powershell -ExecutionPolicy Bypass -File scripts\bundle_gtk4.ps1`
-4. Compile the installer:
+2. Run `build_all.bat`, which builds everything, bundles GTK4 and compiles the installer. To compile by hand after building:
    ```
    "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" installer\spambayes_outlook.iss
    ```
-5. Output: `installer\output\SpamBayes_Outlook_Setup_0.3.0a11.exe`
+3. Output: `installer\output\SpamBayes_Outlook_Setup_0.3.0a11.exe`
+
+The version lives in the workspace `Cargo.toml`, the `.iss` (`MyAppVersion` and `MyAppSemVer`) and `installer\version_manifest.json`. `scripts\bump_version.ps1` updates them together.
 
 ### What the InnoSetup installer does
 
-- Detects Outlook bitness (32-bit vs 64-bit) automatically
-- Warns if Outlook is running
-- Copies the correct DLL to `C:\Program Files\SpamBayes\`
-- Bundles GTK4 runtime DLLs alongside the add-in
-- Registers the COM DLL via `regsvr32`
-- Adds an entry in Windows Add/Remove Programs
-- Clean uninstall (deregisters COM, removes files, cleans registry)
+- Shows the AGPL-3.0 license page
+- Blocks until Outlook is closed. It checks the Outlook mutex and the `OUTLOOK.EXE` process at startup and again just before copying files
+- Detects Outlook bitness from the Office `Bitness` registry value, falling back to the Click-to-Run `Platform` value. If neither is found, it installs and registers both DLLs
+- Installs `spambayes_addin.dll` (64-bit) and/or `spambayes_addin_x86.dll` (32-bit, registered in the WOW64 view) to `C:\Program Files\SpamBayes\`. A DLL that is still locked is replaced on reboot
+- Installs the 64-bit Manager, Clues viewer and `spambayes_migrate.exe`, the bundled GTK4 runtime, and the toolbar button images
+- Writes `install_target_version` to `%LOCALAPPDATA%\SpamBayes\default.ini`, so the add-in can report an update that did not load
+- Creates Start Menu shortcuts and an Add/Remove Programs entry
+- Offers to move from Python SpamBayes (see below)
+- Uninstall unregisters both DLLs and removes the install directory
 
 ## Moving from the Python SpamBayes add-in
 
@@ -91,11 +92,13 @@ back at the Python CLSID. Re-run the installer to switch to the Rust add-in agai
 If you prefer to register/unregister the DLL manually:
 
 ```cmd
-REM Register (as admin)
+REM 64-bit Outlook (as admin): register, then unregister
 regsvr32 "path\to\spambayes_addin.dll"
-
-REM Unregister (as admin)
 regsvr32 /u "path\to\spambayes_addin.dll"
+
+REM 32-bit Outlook (as admin): register, then unregister
+C:\Windows\SysWOW64\regsvr32.exe "path\to\spambayes_addin_x86.dll"
+C:\Windows\SysWOW64\regsvr32.exe /u "path\to\spambayes_addin_x86.dll"
 ```
 
 ## Registry Entries Created
@@ -111,15 +114,18 @@ The add-in creates these registry entries when registered:
 
 ## Troubleshooting
 
-**Build fails with "pkg-config has not been configured to support cross-compilation"**
-- This means you're trying to build 32-bit without 32-bit GTK4 libraries
-- Fix: use `build_all.bat` (64-bit only) or install `mingw-w64-i686-gtk4`
+**Build fails because the i686 target is missing**
+- Fix: `rustup target add i686-pc-windows-msvc`. Only the DLL is built for 32-bit, so no 32-bit GTK4 is needed
+
+**Installer says Outlook is running**
+- Close Outlook, check Task Manager for a lingering `OUTLOOK.EXE`, then click Retry. Installing over a loaded DLL would leave the old version in place
 
 **GTK4 DLLs not found at runtime**
-- Run `scripts\bundle_gtk4.ps1` to copy GTK4 DLLs into the bundle directory
+- Run `scripts\bundle_gtk4.ps1 -X64Only` to copy GTK4 DLLs into `gtk4-bundle\x64`
 - The installer copies these alongside the add-in DLL
 
 **Outlook doesn't show the add-in after install**
 - Restart Outlook completely (check Task Manager for lingering processes)
-- Verify COM registration: check for `SpamBayes.OutlookAddin` in registry
+- Verify COM registration: check for `SpamBayes.OutlookAddin` in registry (WOW64 view for 32-bit Outlook)
+- Confirm the registered DLL matches Outlook's bitness (`spambayes_addin_x86.dll` for 32-bit Outlook)
 - Check Outlook's disabled add-ins list: File → Options → Add-ins → Manage COM Add-ins
