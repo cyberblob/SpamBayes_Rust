@@ -92,14 +92,6 @@ pub struct GeneralTab {
     /// Outer scrollable container (the tab page widget).
     pub container: ScrolledWindow,
 
-    // ─── Configuration ───────────────────────────────────────────────────
-    /// Copy of the app config for launching the wizard.
-    #[allow(dead_code)]
-    config: AppConfig,
-
-    /// Folder provider for launching the Filter Now dialog.
-    folder_provider: Rc<dyn FolderProvider>,
-
     // ─── Dynamic labels ──────────────────────────────────────────────────
     /// "Database has X good and Y spam." label.
     db_status_label: Label,
@@ -109,15 +101,6 @@ pub struct GeneralTab {
     filter_status_label: Label,
     /// Status indicator dot (green=active, red=paused).
     status_dot: DrawingArea,
-    /// Watched folder name label.
-    #[allow(dead_code)]
-    watched_folder_label: Label,
-    /// Spam folder name label.
-    #[allow(dead_code)]
-    spam_folder_label: Label,
-    /// Unsure folder name label.
-    #[allow(dead_code)]
-    unsure_folder_label: Label,
 
     // ─── Run Filter Now ──────────────────────────────────────────────────
     /// "Run Filter Now" button.
@@ -346,15 +329,10 @@ impl GeneralTab {
 
         Self {
             container,
-            config: config.clone(),
-            folder_provider,
             db_status_label,
             imbalance_label,
             filter_status_label,
             status_dot,
-            watched_folder_label,
-            spam_folder_label,
-            unsure_folder_label,
             run_filter_btn,
             filter_progress,
             filter_results_label,

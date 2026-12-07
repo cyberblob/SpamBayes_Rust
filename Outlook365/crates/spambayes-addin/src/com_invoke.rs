@@ -199,7 +199,7 @@ pub unsafe fn get_dispid(disp: *mut c_void, name: &str) -> Result<i32, HRESULT> 
 
     let hr = ((*vtbl).get_ids_of_names)(
         disp,
-        &IID_NULL,
+        &raw const IID_NULL,
         &raw mut name_ptr,
         1,
         0, // LOCALE_SYSTEM_DEFAULT
@@ -239,7 +239,7 @@ pub unsafe fn dispatch_get(disp: *mut c_void, name: &str) -> Result<*mut c_void,
     let hr = ((*vtbl).invoke)(
         disp,
         dispid,
-        &IID_NULL,
+        &raw const IID_NULL,
         0,
         DISPATCH_PROPERTYGET | DISPATCH_METHOD,
         &raw mut params,
@@ -289,7 +289,7 @@ pub unsafe fn dispatch_put(
     let hr = ((*vtbl).invoke)(
         disp,
         dispid,
-        &IID_NULL,
+        &raw const IID_NULL,
         0,
         DISPATCH_PROPERTYPUT,
         &raw mut params,
@@ -342,7 +342,7 @@ pub unsafe fn dispatch_invoke_method(
     let hr = ((*vtbl).invoke)(
         disp,
         dispid,
-        &IID_NULL,
+        &raw const IID_NULL,
         0,
         DISPATCH_METHOD,
         &raw mut params,
@@ -394,7 +394,7 @@ pub unsafe fn dispatch_get_string(disp: *mut c_void, name: &str) -> Option<Strin
     let hr = ((*vtbl).invoke)(
         disp,
         dispid,
-        &IID_NULL,
+        &raw const IID_NULL,
         0,
         DISPATCH_PROPERTYGET | DISPATCH_METHOD,
         &raw mut params,
@@ -413,12 +413,12 @@ pub unsafe fn dispatch_get_string(disp: *mut c_void, name: &str) -> Option<Strin
             return Some(String::new());
         }
         // Read the BSTR length (stored 4 bytes before the pointer)
-        let len_ptr = (bstr_ptr as *const u8).sub(4) as *const u32;
+        let len_ptr = bstr_ptr.cast::<u8>().sub(4).cast::<u32>();
         let byte_len = *len_ptr as usize;
         let char_len = byte_len / 2;
         let slice = std::slice::from_raw_parts(bstr_ptr, char_len);
         let s = String::from_utf16_lossy(slice);
-        SysFreeString(bstr_ptr as *mut u16);
+        SysFreeString(bstr_ptr.cast_mut());
         Some(s)
     } else {
         variant_clear(&mut result);
@@ -505,7 +505,7 @@ unsafe extern "system" fn button_sink_release(this: *mut c_void) -> u32 {
     let prev = sink.ref_count.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
     let new_count = prev - 1;
     if new_count == 0 {
-        let _ = Box::from_raw(this as *mut ButtonEventSink);
+        let _ = Box::from_raw(this.cast::<ButtonEventSink>());
     }
     new_count
 }
@@ -573,7 +573,7 @@ pub unsafe fn advise_button_click(button_ptr: *mut c_void, callback: fn()) -> Op
         ref_count: std::sync::atomic::AtomicU32::new(1),
         callback,
     });
-    let sink_ptr = Box::into_raw(sink) as *mut c_void;
+    let sink_ptr = Box::into_raw(sink).cast::<c_void>();
 
     // Advise
     let cp_vtbl = *(cp_ptr as *const *const IConnectionPointVtbl);

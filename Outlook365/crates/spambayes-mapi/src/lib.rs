@@ -24,7 +24,6 @@
 #![allow(clippy::struct_field_names)]
 // Suppress dead-code warnings for fields that will be used once method
 // implementations are added in task 9.
-#![allow(dead_code)]
 
 //! `SpamBayes` MAPI - MAPI abstraction layer.
 //!
@@ -235,8 +234,6 @@ impl Message {
 /// established (task 9).
 #[derive(Debug)]
 pub struct MapiSession {
-    /// Opaque session handle (will be a typed MAPI session pointer).
-    session_handle: *mut c_void,
     /// Entry ID of the default message store for this profile.
     default_store_id: Option<Vec<u8>>,
 }
@@ -252,7 +249,6 @@ impl MapiSession {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            session_handle: std::ptr::null_mut(),
             default_store_id: None,
         }
     }
@@ -285,8 +281,6 @@ impl Default for MapiSession {
 /// established (task 9).
 #[derive(Debug)]
 pub struct MessageStore {
-    /// Reference back to the owning session (raw pointer for now).
-    session: *mut c_void,
     /// Entry ID of this message store.
     store_id: Vec<u8>,
     /// Display name of this message store.

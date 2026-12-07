@@ -143,6 +143,169 @@ fn clear_user_moved(mail_item: *mut c_void) {
     }
 }
 
+/// How long after a filter move an item reappearing in the watched folder
+/// is treated as an Exchange bounce-back rather than a user recovery. Also
+/// how long ItemAdd events in the spam folder are attributed to the filter.
+const BOUNCE_WINDOW: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// When the filter last moved/copied each message (this session only).
+static FILTER_MOVE_TIMES: std::sync::LazyLock<Mutex<std::collections::HashMap<String, std::time::Instant>>> =
+    std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
+
+/// Note that the filter is about to move/copy the message with this identity.
+fn note_filter_move(key: &str) {
+    if let Ok(mut map) = FILTER_MOVE_TIMES.lock() {
+        let now = std::time::Instant::now();
+        if map.len() > 512 {
+            map.retain(|_, t| now.duration_since(*t) < BOUNCE_WINDOW * 10);
+        }
+        map.insert(key.to_string(), now);
+    }
+}
+
+/// Time since the filter last moved/copied this message, if this session did.
+fn filter_move_age(key: &str) -> Option<std::time::Duration> {
+    FILTER_MOVE_TIMES
+        .lock()
+        .ok()
+        .and_then(|m| m.get(key).map(std::time::Instant::elapsed))
+}
+
+/// Forget in-session filter-move tracking for a message the user has
+/// deliberately put somewhere else.
+fn forget_filter_move(key: &str) {
+    if let Ok(mut m) = FILTER_MOVE_TIMES.lock() {
+        m.remove(key);
+    }
+    if let Ok(mut m) = RECENTLY_FILTERED.lock() {
+        m.remove(key);
+    }
+}
+
+/// Read the message content used for training: MIME if available, else
+/// transport headers plus body.
+unsafe fn get_training_bytes(mail_item: *mut c_void) -> Option<Vec<u8>> {
+    if let Some(bytes) = get_mime_content(mail_item) {
+        if !bytes.is_empty() {
+            return Some(bytes);
+        }
+    }
+    let body = dispatch_get_string(mail_item, "Body").unwrap_or_default();
+    let headers = get_transport_headers(mail_item).unwrap_or_default();
+    if headers.is_empty() && body.is_empty() {
+        return None;
+    }
+    let mut content = String::new();
+    if headers.is_empty() {
+        let subject = dispatch_get_string(mail_item, "Subject").unwrap_or_default();
+        content.push_str(&format!("Subject: {subject}\r\n\r\n"));
+    } else {
+        content.push_str(&headers);
+        content.push_str("\r\n\r\n");
+    }
+    content.push_str(&body);
+    Some(content.into_bytes())
+}
+
+/// Recovery training: a message the filter earlier moved to the spam or
+/// unsure folder (or that the user trained as spam) has turned up in a
+/// watched folder again. Train it as ham.
+///
+/// Returns `true` if the message was trained and must not be filtered again.
+unsafe fn try_recovery_training(
+    sink: &FolderItemsSink,
+    mail_item: *mut c_void,
+    subject: &str,
+    debug_path: &str,
+) -> bool {
+    let enabled = sink.state.lock().is_ok_and(|s| s.config.training.train_recovered_spam);
+    if !enabled {
+        return false;
+    }
+    // The Not Spam button has already trained and moved this message.
+    if was_user_moved_as_ham(mail_item) {
+        return false;
+    }
+    let Some(key) = get_message_identity(mail_item) else { return false };
+    let Some(info) = crate::addin_core::incr_lookup(&key) else { return false };
+    let filtered_away = matches!(
+        info.classification,
+        Some(Classification::Spam | Classification::Unsure)
+    ) && info.original_folder.is_some();
+    let trained_spam = info.trained_as == Some(true);
+    if (!filtered_away && !trained_spam) || info.trained_as == Some(false) {
+        return false;
+    }
+    // Shortly after our own move, a return is an Exchange bounce-back and
+    // is handled by the bounce logic, not training.
+    if filter_move_age(&key).is_some_and(|age| age < BOUNCE_WINDOW) {
+        return false;
+    }
+    let Some(bytes) = get_training_bytes(mail_item) else { return false };
+    match crate::addin_core::incr_train(&key, &bytes, subject, false) {
+        Ok(()) => {
+            forget_filter_move(&key);
+            log_pipe(debug_path, &format!(
+                "RECOVERY '{subject}' came back from spam/unsure; trained as ham and left in place"
+            ));
+            true
+        }
+        Err(e) => {
+            log_pipe(debug_path, &format!(
+                "RECOVERY training failed for '{subject}': {e}; message will be filtered normally"
+            ));
+            false
+        }
+    }
+}
+
+/// Manual-spam training: a message appeared in the spam folder. If the
+/// filter didn't put it there, the user dragged it there; train as spam.
+unsafe fn handle_spam_folder_add(sink: &FolderItemsSink, mail_item: *mut c_void) {
+    let debug_path = debug_log_path();
+    let enabled = sink.state.lock().is_ok_and(|s| s.config.training.train_manual_spam);
+    // Items synced down while Outlook is still receiving are not user drags.
+    if !enabled || !crate::sync_sink::is_sync_complete() {
+        return;
+    }
+    let class = dispatch_get_string(mail_item, "MessageClass")
+        .unwrap_or_default()
+        .to_uppercase();
+    if !class.starts_with("IPM.NOTE") {
+        return;
+    }
+    let Some(key) = get_message_identity(mail_item) else { return };
+    // Our own move (or bounce re-move) into the spam folder.
+    if filter_move_age(&key).is_some_and(|age| age < BOUNCE_WINDOW) {
+        return;
+    }
+    // The Spam button already trained this message.
+    if was_user_moved_as_spam(mail_item) {
+        return;
+    }
+    if let Some(info) = crate::addin_core::incr_lookup(&key) {
+        if info.trained_as == Some(true) {
+            return;
+        }
+        // Classified as spam and not since recovered: nothing new to learn.
+        if info.classification == Some(Classification::Spam) && info.trained_as.is_none() {
+            return;
+        }
+    }
+    let subject = dispatch_get_string(mail_item, "Subject")
+        .or_else(|| dispatch_get_string(mail_item, "ConversationTopic"))
+        .unwrap_or_else(|| "<no subject>".to_string());
+    let Some(bytes) = get_training_bytes(mail_item) else { return };
+    match crate::addin_core::incr_train(&key, &bytes, &subject, true) {
+        Ok(()) => log_pipe(&debug_path, &format!(
+            "MANUAL SPAM '{subject}' was moved to the spam folder; trained as spam"
+        )),
+        Err(e) => log_pipe(&debug_path, &format!(
+            "MANUAL SPAM training skipped for '{subject}': {e}"
+        )),
+    }
+}
+
 /// Record that a message was moved by the filter engine (for bounce-back detection
 /// on Exchange stores that don't support persisting scores to UserProperties).
 fn mark_as_filter_moved(mail_item: *mut c_void, score_pct: f64) {
@@ -191,7 +354,7 @@ unsafe fn get_message_identity(mail_item: *mut c_void) -> Option<String> {
     if subject.is_empty() && sender.is_empty() && conv_index.is_empty() {
         return None;
     }
-    Some(format!("{}|{}|{}", subject, sender, conv_index))
+    Some(format!("{subject}|{sender}|{conv_index}"))
 }
 
 use windows::core::{GUID, HRESULT, PCWSTR};
@@ -342,6 +505,9 @@ pub struct FolderHook {
     pub folder_name: String,
     /// If true, this hook only processes calendar items (no startup scan).
     pub calendar_only: bool,
+    /// If true, this hook watches the spam folder for manual-spam training
+    /// (no startup scan, no filtering).
+    pub spam_watch: bool,
 }
 
 // SAFETY: FolderHook is only accessed from the COM STA thread.
@@ -396,6 +562,9 @@ struct FolderItemsSink {
     /// If true, only process calendar items (skip regular mail).
     /// Used for the Inbox hook that exists solely for calendar filtering.
     calendar_only: bool,
+    /// If true, this sink watches the spam folder and only reacts to
+    /// messages the user moved there (manual-spam incremental training).
+    spam_watch: bool,
 }
 
 // SAFETY: FolderItemsSink is allocated on the heap and accessed via COM
@@ -444,7 +613,7 @@ unsafe extern "system" fn folder_sink_release(this: *mut c_void) -> u32 {
     let prev = sink.ref_count.fetch_sub(1, Ordering::SeqCst);
     let new_count = prev - 1;
     if new_count == 0 {
-        let _ = Box::from_raw(this as *mut FolderItemsSink);
+        let _ = Box::from_raw(this.cast::<FolderItemsSink>());
     }
     new_count
 }
@@ -490,7 +659,7 @@ unsafe extern "system" fn folder_sink_invoke(
 
     if disp_id != DISPID_ITEM_ADD {
         log_debug(&debug_path, &format!(
-            "[folder_sink_invoke] Non-ItemAdd event received: DISPID=0x{:X}", disp_id
+            "[folder_sink_invoke] Non-ItemAdd event received: DISPID=0x{disp_id:X}"
         ));
         return HRESULT(0); // S_OK — ignore other events
     }
@@ -532,13 +701,10 @@ unsafe extern "system" fn folder_sink_invoke(
     // STA message pump), queue this event for later processing instead of
     // dropping it. This ensures multi-select operations don't lose events.
     {
-        let mut queue = match EVENT_QUEUE.lock() {
-            Ok(q) => q,
-            Err(_) => {
-                log_debug(&debug_path, "[folder_sink_invoke] EVENT_QUEUE lock poisoned, processing directly");
-                handle_item_add(sink, mail_item);
-                return HRESULT(0);
-            }
+        let mut queue = if let Ok(q) = EVENT_QUEUE.lock() { q } else {
+            log_debug(&debug_path, "[folder_sink_invoke] EVENT_QUEUE lock poisoned, processing directly");
+            handle_item_add(sink, mail_item);
+            return HRESULT(0);
         };
 
         if queue.processing {
@@ -600,6 +766,12 @@ unsafe extern "system" fn folder_sink_invoke(
 unsafe fn handle_item_add(sink: &FolderItemsSink, mail_item: *mut c_void) {
     let debug_path = debug_log_path();
 
+    // The spam-folder hook is only for manual-spam training, never filtering.
+    if sink.spam_watch {
+        handle_spam_folder_add(sink, mail_item);
+        return;
+    }
+
     // ── Sync suppression gate ───────────────────────────────────────────────
     // When timer_wait_for_sync is enabled and sync hasn't completed yet,
     // queue the message for later processing instead of filtering now.
@@ -646,8 +818,7 @@ unsafe fn handle_item_add(sink: &FolderItemsSink, mail_item: *mut c_void) {
         .unwrap_or_else(|| "IPM.Note".to_string());
 
     log_debug(&debug_path, &format!(
-        "  [DEBUG] raw Subject={:?}, ConversationTopic={:?}, resolved='{}'",
-        raw_subject, raw_conv_topic, subject
+        "  [DEBUG] raw Subject={raw_subject:?}, ConversationTopic={raw_conv_topic:?}, resolved='{subject}'"
     ));
 
     // If this sink is calendar-only (Inbox hook), skip non-calendar items immediately
@@ -672,23 +843,23 @@ unsafe fn handle_item_add(sink: &FolderItemsSink, mail_item: *mut c_void) {
     log_debug_important(&debug_path, &format!(
         "========== ItemAdd FIRED in '{}' ==========", sink.folder_name
     ));
-    log_debug_important(&debug_path, &format!("  Subject: {}", subject));
-    log_debug_important(&debug_path, &format!("  Sender: {}", sender));
-    log_debug(&debug_path, &format!("  MessageClass: {}", msg_class));
+    log_debug_important(&debug_path, &format!("  Subject: {subject}"));
+    log_debug_important(&debug_path, &format!("  Sender: {sender}"));
+    log_debug(&debug_path, &format!("  MessageClass: {msg_class}"));
 
     // ── Message class gate ──────────────────────────────────────────────────
     // Only IPM.Note.* and IPM.Anti-Virus.* are regular mail. Anything else
     // (calendar invites, delivery receipts, posts, etc.) needs special handling.
     let upper_class = msg_class.to_uppercase();
 
-    log_debug(&debug_path, &format!("  MessageClass (raw): '{}'", msg_class));
-    log_debug(&debug_path, &format!("  MessageClass (upper): '{}'", upper_class));
+    log_debug(&debug_path, &format!("  MessageClass (raw): '{msg_class}'"));
+    log_debug(&debug_path, &format!("  MessageClass (upper): '{upper_class}'"));
 
     let is_calendar_item = upper_class.starts_with("IPM.SCHEDULE.MEETING")
         || upper_class.starts_with("IPM.SCHEDULE.CANCELED")
         || upper_class.starts_with("IPM.APPOINTMENT");
 
-    log_debug(&debug_path, &format!("  is_calendar_item: {}", is_calendar_item));
+    log_debug(&debug_path, &format!("  is_calendar_item: {is_calendar_item}"));
     log_debug(&debug_path, &format!(
         "  starts_with IPM.SCHEDULE.MEETING: {}",
         upper_class.starts_with("IPM.SCHEDULE.MEETING")
@@ -720,12 +891,9 @@ unsafe fn handle_item_add(sink: &FolderItemsSink, mail_item: *mut c_void) {
             // Determine profile name from the state's config (general.data_directory
             // is empty when using the default profile name)
             let profile_name = {
-                let state = match sink.state.lock() {
-                    Ok(s) => s,
-                    Err(_) => {
-                        log_debug_important(&debug_path, "ERROR: FolderHookState lock poisoned");
-                        return;
-                    }
+                let state = if let Ok(s) = sink.state.lock() { s } else {
+                    log_debug_important(&debug_path, "ERROR: FolderHookState lock poisoned");
+                    return;
                 };
                 // Use the profile name from the config chain or default
                 if state.config.general.data_directory.is_empty() {
@@ -751,16 +919,12 @@ unsafe fn handle_item_add(sink: &FolderItemsSink, mail_item: *mut c_void) {
                 }
                 Err(e) => {
                     log_debug(&debug_path, &format!(
-                        "  Failed to reload config from disk: {:?}, falling back to in-memory",
-                        e
+                        "  Failed to reload config from disk: {e:?}, falling back to in-memory"
                     ));
                     // Fall back to in-memory config
-                    let state = match sink.state.lock() {
-                        Ok(s) => s,
-                        Err(_) => {
-                            log_debug_important(&debug_path, "ERROR: FolderHookState lock poisoned");
-                            return;
-                        }
+                    let state = if let Ok(s) = sink.state.lock() { s } else {
+                        log_debug_important(&debug_path, "ERROR: FolderHookState lock poisoned");
+                        return;
                     };
                     state.config.calendar.clone()
                 }
@@ -787,10 +951,10 @@ unsafe fn handle_item_add(sink: &FolderItemsSink, mail_item: *mut c_void) {
     } else if !upper_class.starts_with("IPM.NOTE") && !upper_class.starts_with("IPM.ANTI-VIRUS") {
         // Non-mail, non-calendar item (e.g. delivery receipt, post, task)
         log_debug(&debug_path, &format!(
-            "  >> NON-MAIL PATH: message class '{}' not recognized, skipping", msg_class
+            "  >> NON-MAIL PATH: message class '{msg_class}' not recognized, skipping"
         ));
         log_pipe(&debug_path, &format!(
-            "SKIP message class '{}' is not IPM.Note/IPM.Anti-Virus (not filtered)", msg_class
+            "SKIP message class '{msg_class}' is not IPM.Note/IPM.Anti-Virus (not filtered)"
         ));
         return;
     } else {
@@ -799,12 +963,9 @@ unsafe fn handle_item_add(sink: &FolderItemsSink, mail_item: *mut c_void) {
 
     // Lock shared state — extract what we need quickly, then release
     let (filter_enabled, save_spam_info, general_config, filter_config) = {
-        let state = match sink.state.lock() {
-            Ok(s) => s,
-            Err(_) => {
-                log_debug_important(&debug_path, "ERROR: FolderHookState lock poisoned");
-                return;
-            }
+        let state = if let Ok(s) = sink.state.lock() { s } else {
+            log_debug_important(&debug_path, "ERROR: FolderHookState lock poisoned");
+            return;
         };
         (
             state.config.filter.enabled,
@@ -818,6 +979,11 @@ unsafe fn handle_item_add(sink: &FolderItemsSink, mail_item: *mut c_void) {
     if !filter_enabled {
         log_debug_important(&debug_path, "Filter disabled, ignoring message");
         log_pipe(&debug_path, "SKIP filtering is disabled in config");
+        return;
+    }
+
+    // Incremental training: a message recovered from spam/unsure is ham.
+    if !is_calendar_item && try_recovery_training(sink, mail_item, &subject, &debug_path) {
         return;
     }
 
@@ -845,12 +1011,10 @@ unsafe fn handle_item_add(sink: &FolderItemsSink, mail_item: *mut c_void) {
             if score >= filter_config.spam_threshold {
                 // Was spam — re-move to spam folder
                 log_debug(&debug_path, &format!(
-                    "  Bounce-back detected: score {:.1}% (spam), re-moving to spam folder",
-                    score
+                    "  Bounce-back detected: score {score:.1}% (spam), re-moving to spam folder"
                 ));
                 log_pipe(&debug_path, &format!(
-                    "CACHED message already has stored score {:.1}% (spam); re-moving to spam folder WITHOUT re-scoring (use_cached_scores=true)",
-                    score
+                    "CACHED message already has stored score {score:.1}% (spam); re-moving to spam folder WITHOUT re-scoring (use_cached_scores=true)"
                 ));
                 if let Some(dest) = &filter_config.spam_folder_id {
                     if filter_config.clear_exchange_scl {
@@ -867,12 +1031,10 @@ unsafe fn handle_item_add(sink: &FolderItemsSink, mail_item: *mut c_void) {
             } else if score >= filter_config.unsure_threshold {
                 // Was unsure — re-move to unsure folder
                 log_debug(&debug_path, &format!(
-                    "  Bounce-back detected: score {:.1}% (unsure), re-moving to unsure folder",
-                    score
+                    "  Bounce-back detected: score {score:.1}% (unsure), re-moving to unsure folder"
                 ));
                 log_pipe(&debug_path, &format!(
-                    "CACHED message already has stored score {:.1}% (unsure); re-moving to unsure folder WITHOUT re-scoring (use_cached_scores=true)",
-                    score
+                    "CACHED message already has stored score {score:.1}% (unsure); re-moving to unsure folder WITHOUT re-scoring (use_cached_scores=true)"
                 ));
                 if let Some(dest) = &filter_config.unsure_folder_id {
                     if filter_config.clear_exchange_scl {
@@ -935,12 +1097,10 @@ unsafe fn handle_item_add(sink: &FolderItemsSink, mail_item: *mut c_void) {
     if let Some(score) = get_filter_moved_score(mail_item) {
         if score >= filter_config.spam_threshold {
             log_debug(&debug_path, &format!(
-                "  Bounce-back detected (in-memory): score {:.1}% (spam), re-moving to spam folder",
-                score
+                "  Bounce-back detected (in-memory): score {score:.1}% (spam), re-moving to spam folder"
             ));
             log_pipe(&debug_path, &format!(
-                "BOUNCE message we moved earlier (score {:.1}%, spam) returned to the watched folder; re-moving to spam folder",
-                score
+                "BOUNCE message we moved earlier (score {score:.1}%, spam) returned to the watched folder; re-moving to spam folder"
             ));
             if let Some(dest) = &filter_config.spam_folder_id {
                 if filter_config.clear_exchange_scl {
@@ -956,12 +1116,10 @@ unsafe fn handle_item_add(sink: &FolderItemsSink, mail_item: *mut c_void) {
             return;
         } else if score >= filter_config.unsure_threshold {
             log_debug(&debug_path, &format!(
-                "  Bounce-back detected (in-memory): score {:.1}% (unsure), re-moving to unsure folder",
-                score
+                "  Bounce-back detected (in-memory): score {score:.1}% (unsure), re-moving to unsure folder"
             ));
             log_pipe(&debug_path, &format!(
-                "BOUNCE message we moved earlier (score {:.1}%, unsure) returned to the watched folder; re-moving to unsure folder",
-                score
+                "BOUNCE message we moved earlier (score {score:.1}%, unsure) returned to the watched folder; re-moving to unsure folder"
             ));
             if let Some(dest) = &filter_config.unsure_folder_id {
                 if filter_config.clear_exchange_scl {
@@ -974,7 +1132,7 @@ unsafe fn handle_item_add(sink: &FolderItemsSink, mail_item: *mut c_void) {
         // Score was ham — message should stay in watch folder
         log_debug(&debug_path, "  Previously filtered as ham (in-memory), skipping");
         log_pipe(&debug_path, &format!(
-            "SKIP this message was already scored {:.1}% (ham) earlier this session; not re-scored", score
+            "SKIP this message was already scored {score:.1}% (ham) earlier this session; not re-scored"
         ));
         return;
     }
@@ -1002,17 +1160,17 @@ unsafe fn handle_item_add(sink: &FolderItemsSink, mail_item: *mut c_void) {
                 return;
             }
             let mut content = String::new();
-            if !headers.is_empty() {
+            if headers.is_empty() {
+                content.push_str(&format!("Subject: {subject}\r\n\r\n"));
+                log_debug(&debug_path, &format!(
+                    "  Content source: Subject + Body ({} bytes)", body.len()
+                ));
+            } else {
                 content.push_str(&headers);
                 content.push_str("\r\n\r\n");
                 log_debug(&debug_path, &format!(
                     "  Content source: Headers ({} bytes) + Body ({} bytes)",
                     headers.len(), body.len()
-                ));
-            } else {
-                content.push_str(&format!("Subject: {}\r\n\r\n", subject));
-                log_debug(&debug_path, &format!(
-                    "  Content source: Subject + Body ({} bytes)", body.len()
                 ));
             }
             content.push_str(&body);
@@ -1022,19 +1180,13 @@ unsafe fn handle_item_add(sink: &FolderItemsSink, mail_item: *mut c_void) {
 
     // Lock filter engine (briefly) to classify
     let result = {
-        let state = match sink.state.lock() {
-            Ok(s) => s,
-            Err(_) => {
-                log_debug_important(&debug_path, "ERROR: FolderHookState lock poisoned");
-                return;
-            }
+        let state = if let Ok(s) = sink.state.lock() { s } else {
+            log_debug_important(&debug_path, "ERROR: FolderHookState lock poisoned");
+            return;
         };
-        let filter_engine = match state.filter_engine.lock() {
-            Ok(fe) => fe,
-            Err(_) => {
-                log_debug_important(&debug_path, "ERROR: FilterEngine lock poisoned");
-                return;
-            }
+        let filter_engine = if let Ok(fe) = state.filter_engine.lock() { fe } else {
+            log_debug_important(&debug_path, "ERROR: FilterEngine lock poisoned");
+            return;
         };
         // Log classifier state for debugging score discrepancies
         {
@@ -1048,8 +1200,8 @@ unsafe fn handle_item_add(sink: &FolderItemsSink, mail_item: *mut c_void) {
         match filter_engine.classify_raw(&message_bytes) {
             Ok(r) => r,
             Err(e) => {
-                log_debug_important(&debug_path, &format!("Classify error: {:?}", e));
-                log_pipe(&debug_path, &format!("CLASSIFY FAILED {:?}; message left in place", e));
+                log_debug_important(&debug_path, &format!("Classify error: {e:?}"));
+                log_pipe(&debug_path, &format!("CLASSIFY FAILED {e:?}; message left in place"));
                 return;
             }
         }
@@ -1062,7 +1214,7 @@ unsafe fn handle_item_add(sink: &FolderItemsSink, mail_item: *mut c_void) {
     };
 
     log_debug_important(&debug_path, &format!(
-        "  *** CLASSIFICATION: {} ***", classification_name
+        "  *** CLASSIFICATION: {classification_name} ***"
     ));
     log_debug_important(&debug_path, &format!(
         "  Score: {:.2}%", result.score_pct
@@ -1119,12 +1271,10 @@ unsafe fn handle_item_add(sink: &FolderItemsSink, mail_item: *mut c_void) {
                     state.config.general.data_directory.clone()
                 }
             };
-            spambayes_config::AppConfig::load(&data_dir, &profile_name)
-                .map(|c| c.calendar)
-                .unwrap_or_else(|_| {
+            spambayes_config::AppConfig::load(&data_dir, &profile_name).map_or_else(|_| {
                     let state = sink.state.lock().unwrap();
                     state.config.calendar.clone()
-                })
+                }, |c| c.calendar)
         };
 
         log_debug(&debug_path, &format!(
@@ -1207,6 +1357,25 @@ unsafe fn handle_item_add(sink: &FolderItemsSink, mail_item: *mut c_void) {
         log_debug(&debug_path, "  Marked as read");
     }
 
+    // Remember the classification so a later user move (recovery from
+    // spam/unsure, or a drag to the spam folder) can train the classifier.
+    // `rec_origin` is set only once a Move has actually succeeded.
+    let rec_key = get_message_identity(mail_item);
+    let rec_origin = if matches!(result.classification, Classification::Spam | Classification::Unsure) {
+        sink.state.lock().ok().and_then(|s| s.config.filter.watch_folder_ids.first().cloned())
+    } else {
+        None
+    };
+    if let Some(k) = &rec_key {
+        if matches!(action, spambayes_config::FilterAction::Move | spambayes_config::FilterAction::Copy)
+            && folder_id.is_some()
+        {
+            // Lets the spam-folder hook tell our own move from a user drag.
+            note_filter_move(k);
+        }
+        crate::addin_core::incr_record(k, result.classification, result.score_pct, None);
+    }
+
     // Perform filter action (move/copy)
     use spambayes_config::FilterAction;
     log_pipe(&debug_path, &format!(
@@ -1239,22 +1408,27 @@ unsafe fn handle_item_add(sink: &FolderItemsSink, mail_item: *mut c_void) {
                         .map_or(0, |d| d.as_secs() as i64);
                     set_cleanup_timestamp_via_property_accessor(mail_item, now_secs, &debug_path);
                 }
-                move_item_to_folder(mail_item, dest_folder_id, &debug_path);
+                let moved = move_item_to_folder(mail_item, dest_folder_id, &debug_path);
+                if moved && rec_origin.is_some() {
+                    if let Some(k) = &rec_key {
+                        crate::addin_core::incr_record(
+                            k, result.classification, result.score_pct, rec_origin.clone(),
+                        );
+                    }
+                }
             } else {
                 log_debug(&debug_path, &format!(
-                    "  Action: MOVE but no {} folder configured, leaving in place",
-                    classification_name
+                    "  Action: MOVE but no {classification_name} folder configured, leaving in place"
                 ));
                 log_pipe(&debug_path, &format!(
-                    "ACTION SKIPPED action is Move but no {} destination folder is configured; message left in place",
-                    classification_name
+                    "ACTION SKIPPED action is Move but no {classification_name} destination folder is configured; message left in place"
                 ));
             }
         }
         FilterAction::Copy => {
             if let Some(dest_folder_id) = folder_id {
                 log_debug(&debug_path, &format!(
-                    "  Action: COPY to {} folder", classification_name
+                    "  Action: COPY to {classification_name} folder"
                 ));
                 if is_online_store {
                     mark_as_filter_moved(mail_item, result.score_pct);
@@ -1274,18 +1448,17 @@ unsafe fn handle_item_add(sink: &FolderItemsSink, mail_item: *mut c_void) {
                 copy_item_to_folder(mail_item, dest_folder_id, &debug_path);
             } else {
                 log_debug(&debug_path, &format!(
-                    "  Action: COPY but no {} folder configured", classification_name
+                    "  Action: COPY but no {classification_name} folder configured"
                 ));
                 log_pipe(&debug_path, &format!(
-                    "ACTION SKIPPED action is Copy but no {} destination folder is configured; message left in place",
-                    classification_name
+                    "ACTION SKIPPED action is Copy but no {classification_name} destination folder is configured; message left in place"
                 ));
             }
         }
         FilterAction::Untouched => {
             log_debug(&debug_path, "  Action: UNTOUCHED (leave in place)");
             log_pipe(&debug_path, &format!(
-                "ACTION {} is set to Untouched; message left in place", classification_name
+                "ACTION {classification_name} is set to Untouched; message left in place"
             ));
         }
     }
@@ -1312,7 +1485,7 @@ unsafe fn handle_item_add(sink: &FolderItemsSink, mail_item: *mut c_void) {
     }
 
     log_debug(&debug_path, &format!(
-        "  Processing COMPLETE for '{}'\n", subject
+        "  Processing COMPLETE for '{subject}'\n"
     ));
     log_pipe(&debug_path, &format!(
         "DONE '{}' -> {} ({:.2}%)", subject, classification_name, result.score_pct
@@ -1380,12 +1553,12 @@ pub unsafe fn get_mime_content(mail_item: *mut c_void) -> Option<Vec<u8>> {
         if bstr_ptr.is_null() {
             return None;
         }
-        let len_ptr = (bstr_ptr as *const u8).sub(4) as *const u32;
+        let len_ptr = bstr_ptr.cast::<u8>().sub(4).cast::<u32>();
         let byte_len = *len_ptr as usize;
         let char_len = byte_len / 2;
         let slice = std::slice::from_raw_parts(bstr_ptr, char_len);
         let s = String::from_utf16_lossy(slice);
-        SysFreeString(bstr_ptr as *mut u16);
+        SysFreeString(bstr_ptr.cast_mut());
         Some(s.into_bytes())
     } else if result.vt == (0x2000 | 0x11) {
         // VT_ARRAY | VT_UI1 — SafeArray of bytes
@@ -1444,12 +1617,12 @@ unsafe fn get_transport_headers(mail_item: *mut c_void) -> Option<String> {
     if bstr_ptr.is_null() {
         return None;
     }
-    let len_ptr = (bstr_ptr as *const u8).sub(4) as *const u32;
+    let len_ptr = bstr_ptr.cast::<u8>().sub(4).cast::<u32>();
     let byte_len = *len_ptr as usize;
     let char_len = byte_len / 2;
     let slice = std::slice::from_raw_parts(bstr_ptr, char_len);
     let s = String::from_utf16_lossy(slice);
-    SysFreeString(bstr_ptr as *mut u16);
+    SysFreeString(bstr_ptr.cast_mut());
     Some(s)
 }
 
@@ -1552,13 +1725,10 @@ unsafe fn clear_scl_on_item(mail_item: *mut c_void, debug_path: &str) {
     // PR_CONTENT_FILTER_SCL schema URL (MAPI property tag 0x40760003 = PT_LONG)
     let schema = "http://schemas.microsoft.com/mapi/proptag/0x40760003";
 
-    let dispid = match get_dispid_on(prop_accessor, "SetProperty") {
-        Some(id) => id,
-        None => {
-            log_debug(debug_path, "  clear_scl: cannot resolve SetProperty DISPID");
-            release_dispatch(prop_accessor);
-            return;
-        }
+    let dispid = if let Some(id) = get_dispid_on(prop_accessor, "SetProperty") { id } else {
+        log_debug(debug_path, "  clear_scl: cannot resolve SetProperty DISPID");
+        release_dispatch(prop_accessor);
+        return;
     };
 
     let vtbl = *(prop_accessor as *const *const IDispatchVtblRaw);
@@ -1637,13 +1807,10 @@ pub(crate) unsafe fn set_cleanup_timestamp_via_property_accessor(
     // Named property schema in PS_PUBLIC_STRINGS namespace
     let schema = "http://schemas.microsoft.com/mapi/string/{00020329-0000-0000-C000-000000000046}/SpamBayesCleanupTimestamp";
 
-    let dispid = match get_dispid_on(prop_accessor, "SetProperty") {
-        Some(id) => id,
-        None => {
-            log_debug(debug_path, "  set_cleanup_ts: cannot resolve SetProperty DISPID");
-            release_dispatch(prop_accessor);
-            return;
-        }
+    let dispid = if let Some(id) = get_dispid_on(prop_accessor, "SetProperty") { id } else {
+        log_debug(debug_path, "  set_cleanup_ts: cannot resolve SetProperty DISPID");
+        release_dispatch(prop_accessor);
+        return;
     };
 
     let vtbl = *(prop_accessor as *const *const IDispatchVtblRaw);
@@ -1687,8 +1854,7 @@ pub(crate) unsafe fn set_cleanup_timestamp_via_property_accessor(
 
     if hr.0 == 0 {
         log_debug(debug_path, &format!(
-            "  set_cleanup_ts: SpamBayesCleanupTimestamp set to {} via PropertyAccessor",
-            timestamp
+            "  set_cleanup_ts: SpamBayesCleanupTimestamp set to {timestamp} via PropertyAccessor"
         ));
     } else {
         log_debug(debug_path, &format!(
@@ -1716,9 +1882,7 @@ unsafe fn save_score_to_item(
 
     // Try Find first
     let existing = dispatch_invoke_with_bstr(user_props, "Find", field_name);
-    let prop = if !existing.is_null() {
-        existing
-    } else {
+    let prop = if existing.is_null() {
         // Add(Name, Type) where olNumber = 1
         let added = dispatch_add_property(user_props, field_name, 1);
         if added.is_null() {
@@ -1726,6 +1890,8 @@ unsafe fn save_score_to_item(
             return;
         }
         added
+    } else {
+        existing
     };
 
     // Set Value property on the UserProperty
@@ -1787,15 +1953,12 @@ pub unsafe fn move_item_to_folder(
     };
 
     // MailItem.Move(DestFolder)
-    let dispid = match get_dispid_on(mail_item, "Move") {
-        Some(id) => id,
-        None => {
-            log_debug(debug_path, "move_item: cannot resolve Move DISPID");
-            log_pipe(debug_path, "MOVE FAILED cannot resolve MailItem.Move");
-            release_dispatch(folder);
-            release_dispatch(namespace);
-            return false;
-        }
+    let dispid = if let Some(id) = get_dispid_on(mail_item, "Move") { id } else {
+        log_debug(debug_path, "move_item: cannot resolve Move DISPID");
+        log_pipe(debug_path, "MOVE FAILED cannot resolve MailItem.Move");
+        release_dispatch(folder);
+        release_dispatch(namespace);
+        return false;
     };
 
     let mut arg = Variant::default();
@@ -1844,7 +2007,7 @@ unsafe fn delete_item(mail_item: *mut c_void, debug_path: &str) {
             log_debug(debug_path, "  Item deleted successfully");
         }
         Err(e) => {
-            log_debug(debug_path, &format!("  Failed to delete item: {:?}", e));
+            log_debug(debug_path, &format!("  Failed to delete item: {e:?}"));
         }
     }
 }
@@ -1878,14 +2041,13 @@ fn show_calendar_prompt(subject: &str, sender: &str) -> CalendarPromptResult {
     let title = "SpamBayes - Spam Calendar Invitation";
     let message = format!(
         "A calendar invitation has been classified as spam.\n\n\
-         Subject: {}\n\
-         From: {}\n\n\
+         Subject: {subject}\n\
+         From: {sender}\n\n\
          ─────────────────────────────────\n\
          [Yes]       Delete this item\n\
          [No]        Keep it (not spam)\n\
          [Cancel]   Do nothing\n\
-         ─────────────────────────────────",
-        subject, sender
+         ─────────────────────────────────"
     );
 
     let title_w: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
@@ -2071,31 +2233,52 @@ pub unsafe fn setup_folder_hooks(
     };
 
     for folder_id in watch_folder_ids {
-        match hook_single_folder(namespace, folder_id, Arc::clone(&state)) {
-            Some(hook) => {
-                log_debug(&debug_path, &format!(
-                    "Watching folder '{}' for new messages", hook.folder_name
-                ));
-                log_pipe(&debug_path, &format!(
-                    "HOOK OK watching '{}' for ItemAdd events", hook.folder_name
-                ));
-                hooks.push(hook);
-            }
-            None => {
-                log_debug(&debug_path, &format!(
-                    "Failed to hook folder: store={}, entry={}",
-                    &folder_id.store_id.0[..8.min(folder_id.store_id.0.len())],
-                    &folder_id.entry_id.0[..8.min(folder_id.entry_id.0.len())]
-                ));
-                log_pipe(&debug_path, &format!(
-                    "HOOK FAILED folder store={}..., entry={}... (stale/unresolvable folder ID? re-select the watched folder in the Manager)",
-                    &folder_id.store_id.0[..8.min(folder_id.store_id.0.len())],
-                    &folder_id.entry_id.0[..8.min(folder_id.entry_id.0.len())]
-                ));
-            }
+        if let Some(hook) = hook_single_folder(namespace, folder_id, Arc::clone(&state), false) {
+            log_debug(&debug_path, &format!(
+                "Watching folder '{}' for new messages", hook.folder_name
+            ));
+            log_pipe(&debug_path, &format!(
+                "HOOK OK watching '{}' for ItemAdd events", hook.folder_name
+            ));
+            hooks.push(hook);
+        } else {
+            log_debug(&debug_path, &format!(
+                "Failed to hook folder: store={}, entry={}",
+                &folder_id.store_id.0[..8.min(folder_id.store_id.0.len())],
+                &folder_id.entry_id.0[..8.min(folder_id.entry_id.0.len())]
+            ));
+            log_pipe(&debug_path, &format!(
+                "HOOK FAILED folder store={}..., entry={}... (stale/unresolvable folder ID? re-select the watched folder in the Manager)",
+                &folder_id.store_id.0[..8.min(folder_id.store_id.0.len())],
+                &folder_id.entry_id.0[..8.min(folder_id.entry_id.0.len())]
+            ));
         }
     }
 
+    // Manual-spam training: watch the spam folder for messages the user
+    // drags into it (Python add-in: SpamFolderItemsEvent).
+    let mut extra_requested = 0;
+    let spam_watch_id = state.lock().ok().and_then(|s| {
+        if s.config.training.train_manual_spam {
+            s.config.filter.spam_folder_id.clone()
+        } else {
+            None
+        }
+    });
+    if let Some(spam_id) = spam_watch_id {
+        if !watch_folder_ids.contains(&spam_id) {
+            extra_requested += 1;
+            if let Some(hook) = hook_single_folder(namespace, &spam_id, Arc::clone(&state), true) {
+                log_pipe(&debug_path, &format!(
+                    "HOOK OK watching spam folder '{}' for manually moved messages (manual-spam training)",
+                    hook.folder_name
+                ));
+                hooks.push(hook);
+            } else {
+                log_pipe(&debug_path, "HOOK FAILED could not watch the spam folder for manual-spam training");
+            }
+        }
+    }
     // If calendar filtering is enabled, also hook the Inbox (olFolderInbox = 6)
     // because calendar meeting requests arrive in the Inbox, not Junk Email.
     {
@@ -2129,7 +2312,7 @@ pub unsafe fn setup_folder_hooks(
     ));
     log_pipe(&debug_path, &format!(
         "HOOKS ACTIVE {} of {} requested{}",
-        hooks.len(), watch_folder_ids.len(),
+        hooks.len(), watch_folder_ids.len() + extra_requested,
         if hooks.is_empty() { " (NOTHING IS BEING WATCHED)" } else { "" }
     ));
     hooks
@@ -2144,15 +2327,18 @@ pub unsafe fn setup_folder_hooks(
 /// # Safety
 /// Must be called from the COM STA thread.
 pub unsafe fn drain_sync_queue() {
+    drain_sync_queue_inner();
+    // Now that sync is done, run any startup scan that was postponed.
+    crate::addin_core::run_deferred_startup_scan();
+}
+
+unsafe fn drain_sync_queue_inner() {
     let debug_path = debug_log_path();
 
     let items: Vec<SyncPendingItem> = {
-        match SYNC_PENDING_QUEUE.lock() {
-            Ok(mut queue) => queue.drain(..).collect(),
-            Err(_) => {
-                log_debug_important(&debug_path, "drain_sync_queue: SYNC_PENDING_QUEUE lock poisoned");
-                return;
-            }
+        if let Ok(mut queue) = SYNC_PENDING_QUEUE.lock() { queue.drain(..).collect() } else {
+            log_debug_important(&debug_path, "drain_sync_queue: SYNC_PENDING_QUEUE lock poisoned");
+            return;
         }
     };
 
@@ -2163,7 +2349,7 @@ pub unsafe fn drain_sync_queue() {
     }
 
     log_debug_important(&debug_path, &format!(
-        "drain_sync_queue: processing {} queued messages", count
+        "drain_sync_queue: processing {count} queued messages"
     ));
 
     for item in items {
@@ -2174,6 +2360,7 @@ pub unsafe fn drain_sync_queue() {
             state: item.state,
             folder_name: item.folder_name,
             calendar_only: item.calendar_only,
+            spam_watch: false,
         };
         handle_item_add(&temp_sink, item.mail_item);
         // Release the AddRef we took when queuing.
@@ -2183,13 +2370,13 @@ pub unsafe fn drain_sync_queue() {
     }
 
     log_debug_important(&debug_path, &format!(
-        "drain_sync_queue: finished processing {} messages", count
+        "drain_sync_queue: finished processing {count} messages"
     ));
 }
 
 /// Returns the number of messages currently queued pending sync completion.
 pub fn sync_queue_len() -> usize {
-    SYNC_PENDING_QUEUE.lock().map(|q| q.len()).unwrap_or(0)
+    SYNC_PENDING_QUEUE.lock().map_or(0, |q| q.len())
 }
 
 /// Scan existing items in watched folders and filter any that haven't been scored.
@@ -2222,34 +2409,32 @@ pub unsafe fn scan_existing_items(
 
     // Get the score field name and use_cached_scores from config
     let score_field = {
-        let st = match state.lock() {
-            Ok(s) => s,
-            Err(_) => {
-                release_dispatch(namespace);
-                release_dispatch(app_ptr);
-                return;
-            }
+        let st = if let Ok(s) = state.lock() { s } else {
+            release_dispatch(namespace);
+            release_dispatch(app_ptr);
+            return;
         };
         st.config.general.field_score_name.clone()
     };
 
     let use_cached_scores = {
-        let st = match state.lock() {
-            Ok(s) => s,
-            Err(_) => {
-                release_dispatch(namespace);
-                release_dispatch(app_ptr);
-                return;
-            }
+        let st = if let Ok(s) = state.lock() { s } else {
+            release_dispatch(namespace);
+            release_dispatch(app_ptr);
+            return;
         };
         st.config.filter.use_cached_scores
     };
 
+    let max_items = state
+        .lock()
+        .map_or(0, |s| s.config.filter.startup_scan_max_items);
+
     for hook in hooks {
         // Skip calendar-only hooks (Inbox) — don't scan existing items there
-        if hook.calendar_only {
+        if hook.calendar_only || hook.spam_watch {
             log_debug(&debug_path, &format!(
-                "scan_existing_items: skipping '{}' (calendar-only hook)", hook.folder_name
+                "scan_existing_items: skipping '{}' (calendar-only or spam-watch hook)", hook.folder_name
             ));
             continue;
         }
@@ -2260,6 +2445,7 @@ pub unsafe fn scan_existing_items(
             &score_field,
             &debug_path,
             use_cached_scores,
+            max_items,
         );
     }
 
@@ -2275,6 +2461,7 @@ unsafe fn scan_folder_items(
     score_field: &str,
     debug_path: &str,
     use_cached_scores: bool,
+    max_items: u32,
 ) {
     if items_ptr.is_null() {
         return;
@@ -2288,33 +2475,43 @@ unsafe fn scan_folder_items(
             // Try getting it as a dispatch property that returns a number
             // Use dispatch_get which returns VT_DISPATCH or null
             // Actually Items.Count returns VT_I4, need a different approach
-            match get_items_count(*items_ptr) {
-                Some(c) => c,
-                None => {
-                    log_debug(debug_path, &format!(
-                        "scan_folder_items: cannot get count for '{}'", folder_name
-                    ));
-                    return;
-                }
+            if let Some(c) = get_items_count(*items_ptr) { c } else {
+                log_debug(debug_path, &format!(
+                    "scan_folder_items: cannot get count for '{folder_name}'"
+                ));
+                return;
             }
         }
     };
 
     log_debug(debug_path, &format!(
-        "scan_folder_items: '{}' has {} items", folder_name, count
+        "scan_folder_items: '{folder_name}' has {count} items"
     ));
     log_pipe(debug_path, &format!(
-        "STARTUP SCAN '{}' has {} existing items to check", folder_name, count
+        "STARTUP SCAN '{folder_name}' has {count} existing items to check"
     ));
 
     if count == 0 {
         return;
     }
 
-    // Iterate items (1-based index in COM)
+    // Optionally limit the scan to the newest items (0 = no limit). New mail
+    // is appended at the end of the collection, so scan the tail.
+    let first = if max_items == 0 {
+        1
+    } else {
+        (i64::from(count) - i64::from(max_items) + 1).max(1) as i32
+    };
+    if first > 1 {
+        log_pipe(debug_path, &format!(
+            "STARTUP SCAN '{folder_name}' limited to newest {max_items} of {count} items"
+        ));
+    }
+
+    // Iterate items (1-based index in COM), newest first
     let mut processed = 0;
     let mut skipped = 0;
-    for i in 1..=count {
+    for i in (first..=count).rev() {
         let item = get_items_item(*items_ptr, i);
         if item.is_null() {
             continue;
@@ -2330,6 +2527,7 @@ unsafe fn scan_folder_items(
             state: Arc::clone(state),
             folder_name: folder_name.to_string(),
             calendar_only: false,
+            spam_watch: false,
         };
 
         // If has_score and use_cached_scores, still call handle_item_add
@@ -2339,12 +2537,9 @@ unsafe fn scan_folder_items(
         if has_score && use_cached_scores {
             // Read the existing score - if ham, skip; if spam/unsure, re-move
             let existing_score = get_score_value(item, score_field);
-            let state_guard = match temp_sink.state.lock() {
-                Ok(s) => s,
-                Err(_) => {
-                    release_dispatch(item);
-                    continue;
-                }
+            let state_guard = if let Ok(s) = temp_sink.state.lock() { s } else {
+                release_dispatch(item);
+                continue;
             };
             let unsure_threshold = state_guard.config.filter.unsure_threshold;
             drop(state_guard);
@@ -2358,7 +2553,7 @@ unsafe fn scan_folder_items(
                 }
                 // Score is spam or unsure - go through handle_item_add for bounce-back
                 log_debug(debug_path, &format!(
-                    "  Scanned spam/unsure (score {:.1}%), processing for bounce-back", score
+                    "  Scanned spam/unsure (score {score:.1}%), processing for bounce-back"
                 ));
             } else {
                 // Couldn't read score - go through handle_item_add
@@ -2375,12 +2570,10 @@ unsafe fn scan_folder_items(
     }
 
     log_debug(debug_path, &format!(
-        "scan_folder_items: '{}' processed={}, skipped={} (already scored)",
-        folder_name, processed, skipped
+        "scan_folder_items: '{folder_name}' processed={processed}, skipped={skipped} (already scored)"
     ));
     log_pipe(debug_path, &format!(
-        "STARTUP SCAN '{}' done: processed={}, skipped={} (already scored ham)",
-        folder_name, processed, skipped
+        "STARTUP SCAN '{folder_name}' done: processed={processed}, skipped={skipped} (already scored ham)"
     ));
 }
 
@@ -2389,6 +2582,7 @@ unsafe fn hook_single_folder(
     namespace: *mut c_void,
     folder_id: &FolderId,
     state: Arc<Mutex<FolderHookState>>,
+    spam_watch: bool,
 ) -> Option<FolderHook> {
     let debug_path = debug_log_path();
 
@@ -2423,7 +2617,7 @@ unsafe fn hook_single_folder(
         folder_id.store_id.0.chars().take(16).collect::<String>(),
     ));
     log_pipe(&debug_path, &format!(
-        "HOOK TARGET '{}' path='{}'", folder_name, folder_path
+        "HOOK TARGET '{folder_name}' path='{folder_path}'"
     ));
 
     // Get folder.Items collection
@@ -2440,16 +2634,13 @@ unsafe fn hook_single_folder(
     release_dispatch(folder);
 
     // Connect our sink to the Items collection's ItemsEvents connection point
-    let (cp_ptr, cookie) = match advise_items_event(items, state, &folder_name, false) {
-        Some(result) => result,
-        None => {
-            log_debug(&debug_path, "hook_single_folder: advise failed");
-            log_pipe(&debug_path, &format!(
-                "HOOK FAILED could not connect ItemAdd event sink to '{}'", folder_name
-            ));
-            release_dispatch(items);
-            return None;
-        }
+    let (cp_ptr, cookie) = if let Some(result) = advise_items_event(items, state, &folder_name, false, spam_watch) { result } else {
+        log_debug(&debug_path, "hook_single_folder: advise failed");
+        log_pipe(&debug_path, &format!(
+            "HOOK FAILED could not connect ItemAdd event sink to '{folder_name}'"
+        ));
+        release_dispatch(items);
+        return None;
     };
 
     Some(FolderHook {
@@ -2458,6 +2649,7 @@ unsafe fn hook_single_folder(
         cookie,
         folder_name,
         calendar_only: false,
+        spam_watch,
     })
 }
 
@@ -2478,7 +2670,7 @@ unsafe fn hook_default_folder(
         Ok(p) if !p.is_null() => p,
         _ => {
             log_debug(&debug_path, &format!(
-                "hook_default_folder: GetDefaultFolder({}) failed", folder_type
+                "hook_default_folder: GetDefaultFolder({folder_type}) failed"
             ));
             return None;
         }
@@ -2486,10 +2678,10 @@ unsafe fn hook_default_folder(
 
     // Get folder name for logging
     let folder_name = dispatch_get_string(folder, "Name")
-        .unwrap_or_else(|| format!("DefaultFolder({})", folder_type));
+        .unwrap_or_else(|| format!("DefaultFolder({folder_type})"));
 
     log_debug(&debug_path, &format!(
-        "hook_default_folder: resolved to '{}'", folder_name
+        "hook_default_folder: resolved to '{folder_name}'"
     ));
 
     // Get folder.Items collection
@@ -2506,13 +2698,10 @@ unsafe fn hook_default_folder(
     release_dispatch(folder);
 
     // Connect our sink (calendar-only for default folder hooks)
-    let (cp_ptr, cookie) = match advise_items_event(items, state, &folder_name, true) {
-        Some(result) => result,
-        None => {
-            log_debug(&debug_path, "hook_default_folder: advise failed");
-            release_dispatch(items);
-            return None;
-        }
+    let (cp_ptr, cookie) = if let Some(result) = advise_items_event(items, state, &folder_name, true, false) { result } else {
+        log_debug(&debug_path, "hook_default_folder: advise failed");
+        release_dispatch(items);
+        return None;
     };
 
     Some(FolderHook {
@@ -2521,6 +2710,7 @@ unsafe fn hook_default_folder(
         cookie,
         folder_name,
         calendar_only: true,
+        spam_watch: false,
     })
 }
 
@@ -2532,6 +2722,7 @@ unsafe fn advise_items_event(
     state: Arc<Mutex<FolderHookState>>,
     folder_name: &str,
     calendar_only: bool,
+    spam_watch: bool,
 ) -> Option<(*mut c_void, u32)> {
     // QI for IConnectionPointContainer on the Items collection
     let vtbl = *(items_ptr as *const *const [usize; 3]);
@@ -2565,8 +2756,9 @@ unsafe fn advise_items_event(
         state,
         folder_name: folder_name.to_string(),
         calendar_only,
+        spam_watch,
     });
-    let sink_ptr = Box::into_raw(sink) as *mut c_void;
+    let sink_ptr = Box::into_raw(sink).cast::<c_void>();
 
     // Advise
     let cp_vtbl = *(cp_ptr as *const *const IConnectionPointVtbl);
@@ -2610,16 +2802,16 @@ unsafe fn get_outlook_application() -> *mut c_void {
 
     let mut app_ptr: *mut c_void = ptr::null_mut();
     let hr = CoCreateInstance(
-        &outlook_clsid,
+        &raw const outlook_clsid,
         ptr::null_mut(),
         4, // CLSCTX_LOCAL_SERVER
-        &iid_dispatch,
+        &raw const iid_dispatch,
         &raw mut app_ptr,
     );
 
     if hr != 0 || app_ptr.is_null() {
         log_debug(&debug_log_path(), &format!(
-            "get_outlook_application: CoCreateInstance failed hr={:#X}", hr
+            "get_outlook_application: CoCreateInstance failed hr={hr:#X}"
         ));
         return ptr::null_mut();
     }
@@ -2951,7 +3143,7 @@ fn write_log_line(path: &str, msg: &str) {
         .create(true)
         .append(true)
         .open(path)
-        .and_then(|mut f| writeln!(f, "[{:02}:{:02}:{:02}] {}", hours, minutes, seconds, msg));
+        .and_then(|mut f| writeln!(f, "[{hours:02}:{minutes:02}:{seconds:02}] {msg}"));
 }
 
 // ─── Items Collection Helpers ────────────────────────────────────────────────
@@ -3198,12 +3390,9 @@ impl MapiCleanupMessage {
 
         let schema = "http://schemas.microsoft.com/mapi/string/{00020329-0000-0000-C000-000000000046}/SpamBayesCleanupTimestamp";
 
-        let dispid = match get_dispid_on(prop_accessor, "GetProperty") {
-            Some(id) => id,
-            None => {
-                release_dispatch(prop_accessor);
-                return None;
-            }
+        let dispid = if let Some(id) = get_dispid_on(prop_accessor, "GetProperty") { id } else {
+            release_dispatch(prop_accessor);
+            return None;
         };
 
         let vtbl = *(prop_accessor as *const *const IDispatchVtblRaw);
@@ -3245,12 +3434,12 @@ impl MapiCleanupMessage {
         if result.vt == 8 {
             let bstr_ptr = *(result.data.as_ptr().cast::<*const u16>());
             if !bstr_ptr.is_null() {
-                let len_ptr = (bstr_ptr as *const u8).sub(4) as *const u32;
+                let len_ptr = bstr_ptr.cast::<u8>().sub(4).cast::<u32>();
                 let byte_len = *len_ptr as usize;
                 let char_len = byte_len / 2;
                 let slice = std::slice::from_raw_parts(bstr_ptr, char_len);
                 let s = String::from_utf16_lossy(slice);
-                SysFreeString(bstr_ptr as *mut u16);
+                SysFreeString(bstr_ptr.cast_mut());
                 if let Ok(ts) = s.parse::<i64>() {
                     return Some(FieldValue::Integer(ts));
                 }
@@ -3266,7 +3455,7 @@ impl MapiCleanupMessage {
         // VT_I4 (3): 32-bit integer — widen to i64
         if result.vt == 3 {
             let val = *(result.data.as_ptr().cast::<i32>());
-            return Some(FieldValue::Integer(val as i64));
+            return Some(FieldValue::Integer(i64::from(val)));
         }
 
         // VT_I8 (20): 64-bit integer — read directly
@@ -3346,12 +3535,12 @@ impl MapiCleanupMessage {
         if result.vt == 8 {
             let bstr_ptr = *(result.data.as_ptr().cast::<*const u16>());
             if !bstr_ptr.is_null() {
-                let len_ptr = (bstr_ptr as *const u8).sub(4) as *const u32;
+                let len_ptr = bstr_ptr.cast::<u8>().sub(4).cast::<u32>();
                 let byte_len = *len_ptr as usize;
                 let char_len = byte_len / 2;
                 let slice = std::slice::from_raw_parts(bstr_ptr, char_len);
                 let s = String::from_utf16_lossy(slice);
-                SysFreeString(bstr_ptr as *mut u16);
+                SysFreeString(bstr_ptr.cast_mut());
 
                 // Try parsing as OLE date float
                 if let Ok(ole_date) = s.parse::<f64>() {
@@ -3534,10 +3723,10 @@ fn restrict_filter_for_cutoff(cutoff: i64) -> Option<String> {
     let mut utc = RawSystemTime::default();
     let mut local = RawSystemTime::default();
     unsafe {
-        if FileTimeToSystemTime(&ft, &mut utc) == 0 {
+        if FileTimeToSystemTime(&raw const ft, &raw mut utc) == 0 {
             return None;
         }
-        if SystemTimeToTzSpecificLocalTime(ptr::null(), &utc, &mut local) == 0 {
+        if SystemTimeToTzSpecificLocalTime(ptr::null(), &raw const utc, &raw mut local) == 0 {
             return None;
         }
     }
@@ -3546,6 +3735,7 @@ fn restrict_filter_for_cutoff(cutoff: i64) -> Option<String> {
 
 impl MapiCleanupProvider {
     /// Create a new provider. `app_ptr` is the stored Application IDispatch.
+    #[must_use]
     pub fn new(app_ptr: Option<*mut c_void>) -> Self {
         Self {
             app_ptr,

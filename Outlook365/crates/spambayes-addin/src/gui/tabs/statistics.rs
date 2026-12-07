@@ -28,11 +28,6 @@ pub struct StatisticsTab {
     /// Outer scrollable container (the tab page widget).
     pub container: ScrolledWindow,
 
-    // ─── Statistics Manager (for reset) ──────────────────────────────────
-    /// Optional reference to the statistics manager for reset operations.
-    #[allow(dead_code)]
-    statistics_manager: Option<StatisticsManager>,
-
     // ─── Classification breakdown labels (Req 4.1) ───────────────────────
     /// "Messages classified: {total}"
     total_classified_label: Label,
@@ -279,7 +274,6 @@ impl StatisticsTab {
 
         let tab = Self {
             container,
-            statistics_manager,
             total_classified_label,
             good_label,
             spam_label,

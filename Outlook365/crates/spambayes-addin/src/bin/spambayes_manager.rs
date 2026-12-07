@@ -30,6 +30,7 @@ fn get_data_directory() -> PathBuf {
 /// On success, returns the executor and (nham, nspam) counts.
 fn create_training_executor(
     data_dir: &PathBuf,
+    roni_mode: spambayes_config::RoniMode,
 ) -> Option<(Arc<dyn spambayes_addin::gui::tabs::TrainingExecutor>, u64, u64)> {
     use spambayes_core::classifier::Classifier;
     use spambayes_storage::{MmapDbmBackend, MmapMessageDb, StorageBackend, MessageDatabase};
@@ -118,6 +119,10 @@ fn create_training_executor(
         message_db,
         logger,
         None, // No statistics in standalone mode
+    )
+    .with_roni_mode(
+        roni_mode,
+        data_dir.join(spambayes_storage::roni_pool::POOL_FILE_NAME),
     );
 
     Some((Arc::new(bridge), nham, nspam))
@@ -127,10 +132,10 @@ fn main() {
     // Initialize COM apartment (required for MAPI in a standalone process).
     // Must happen before any MAPI or COM calls.
     unsafe {
-        windows::Win32::System::Com::CoInitializeEx(
+        let _ = windows::Win32::System::Com::CoInitializeEx(
             None,
             windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
-        ).ok();
+        );
     }
 
     // Show a lightweight splash window immediately while heavy initialization
@@ -209,7 +214,7 @@ fn main() {
     });
 
     // Create the training executor (loads classifier database).
-    let training_executor = create_training_executor(&data_dir);
+    let training_executor = create_training_executor(&data_dir, config.training.roni_mode);
 
     // Initialize GTK4 runtime (runs concurrently with MAPI load above).
     let runtime = match spambayes_addin::gui::gtk_runtime::GtkRuntime::init() {

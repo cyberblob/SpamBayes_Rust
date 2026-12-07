@@ -37,21 +37,8 @@ pub(crate) const PR_ENTRYID: u32 = 0x0FFF_0102; // PT_BINARY
 /// `PR_STORE_ENTRYID` — the store entry ID.
 pub(crate) const PR_STORE_ENTRYID: u32 = 0x0FFB_0102; // PT_BINARY
 
-/// `PR_DISPLAY_NAME_A` — display name (ANSI).
-pub(crate) const PR_DISPLAY_NAME_A: u32 = 0x3001_001E; // PT_STRING8
-
 /// `PR_DISPLAY_NAME_W` — display name (Unicode).
 pub(crate) const PR_DISPLAY_NAME_W: u32 = 0x3001_001F; // PT_UNICODE
-
-/// `PR_CONTENT_COUNT` — number of messages in a folder.
-pub(crate) const PR_CONTENT_COUNT: u32 = 0x3602_0003; // PT_LONG
-
-/// `PR_FOLDER_TYPE` — folder type (generic, search, root).
-pub(crate) const PR_FOLDER_TYPE: u32 = 0x3601_0003; // PT_LONG
-
-/// `PR_PARENT_ENTRYID` — entry ID of the parent folder.
-#[allow(dead_code)]
-pub(crate) const PR_PARENT_ENTRYID: u32 = 0x0E09_0102; // PT_BINARY
 
 // ─── MAPI Error Codes ────────────────────────────────────────────────────────
 

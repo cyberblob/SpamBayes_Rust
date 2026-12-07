@@ -32,9 +32,6 @@ const MAPI_NO_MAIL: u32 = 0x00000008;
 const MAPI_EXTENDED: u32 = 0x00000020;
 const MAPI_USE_DEFAULT: u32 = 0x00000040;
 
-/// MAPI initialization flags.
-const MAPI_MULTITHREAD_NOTIFICATIONS: u32 = 0x00000001;
-
 /// MAPI table flags.
 const MAPI_DEFERRED_ERRORS: u32 = 0x00000008;
 
@@ -61,9 +58,7 @@ const RELOP_EQ: u32 = 1;
 const S_OK: i32 = 0;
 
 /// Property type constants.
-const PT_BINARY: u32 = 0x0102;
 const PT_BOOLEAN: u32 = 0x000B;
-const PT_LONG: u32 = 0x0003;
 const PT_STRING8: u32 = 0x001E;
 const PT_UNICODE: u32 = 0x001F;
 
@@ -260,17 +255,6 @@ struct IMAPITableVtbl {
     set_collapse_state: *const c_void,   // slot 25
 }
 
-/// `IMsgStore` vtable — minimal definition for store access.
-#[repr(C)]
-struct IMsgStoreVtbl {
-    // IUnknown (slots 0-2)
-    query_interface: unsafe extern "system" fn(
-        this: *mut c_void, riid: *const [u8; 16], ppv: *mut *mut c_void,
-    ) -> i32,
-    add_ref: unsafe extern "system" fn(this: *mut c_void) -> u32,
-    release: unsafe extern "system" fn(this: *mut c_void) -> u32,
-}
-
 // ─── COM Interface Wrappers ──────────────────────────────────────────────────
 
 /// Raw COM pointer wrapper for `IMAPISession`.
@@ -283,12 +267,6 @@ struct IMAPISessionObj {
 #[repr(C)]
 struct IMAPITableObj {
     vtbl: *const IMAPITableVtbl,
-}
-
-/// Raw COM pointer wrapper for `IMsgStore`.
-#[repr(C)]
-struct IMsgStoreObj {
-    vtbl: *const IMsgStoreVtbl,
 }
 
 // ─── MAPI32.dll FFI Bindings ─────────────────────────────────────────────────
@@ -415,10 +393,13 @@ pub struct StoreInfo {
 ///
 /// ```no_run
 /// use spambayes_mapi::session::MapiSession;
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
 ///
-/// let session = MapiSession::initialize_and_logon()?;
+/// let mut session = MapiSession::initialize_and_logon()?;
 /// let profile = session.get_profile_name()?;
 /// let stores = session.enumerate_stores()?;
+/// # Ok(())
+/// # }
 /// ```
 pub struct MapiSession {
     /// Pointer to the underlying `IMAPISession` COM object.

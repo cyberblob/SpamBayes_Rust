@@ -228,7 +228,6 @@ impl PickleImporter {
 /// This is a simplified representation that captures the types relevant
 /// to `SpamBayes` classifier data.
 #[derive(Debug, Clone)]
-#[allow(dead_code)]
 enum PickleValue {
     /// Python None
     None,
@@ -248,7 +247,7 @@ enum PickleValue {
         state: Option<Box<PickleValue>>,
     },
     /// Boolean
-    Bool(bool),
+    Bool,
 }
 
 impl PickleValue {
@@ -364,8 +363,8 @@ impl<'a> PickleVm<'a> {
                 b'j' => self.op_long_binget()?,
                 b'0' => { self.stack.pop(); } // POP
                 b'2' => self.op_dup()?,
-                0x88 => self.stack.push(PickleValue::Bool(true)),  // NEWTRUE
-                0x89 => self.stack.push(PickleValue::Bool(false)), // NEWFALSE
+                0x88 => self.stack.push(PickleValue::Bool),  // NEWTRUE
+                0x89 => self.stack.push(PickleValue::Bool), // NEWFALSE
                 b'l' => self.op_list()?,
                 b']' => self.stack.push(PickleValue::Tuple(Vec::new())), // EMPTY_LIST (treat as tuple)
                 b'a' => self.op_append()?,
@@ -457,7 +456,8 @@ impl<'a> PickleVm<'a> {
     }
 
     fn read_bytes(&mut self, n: usize) -> Result<&'a [u8], StorageError> {
-        if self.pos + n > self.data.len() {
+        // `n` comes from the file; guard against `usize` overflow on 32-bit builds.
+        if self.pos.checked_add(n).is_none_or(|end| end > self.data.len()) {
             return Err(StorageError::Corrupted(format!(
                 "unexpected end of data reading {n} bytes"
             )));
@@ -692,7 +692,7 @@ impl<'a> PickleVm<'a> {
 
         // Handle Python booleans encoded as INT in protocol 0
         if s == "00" || s == "01" {
-            self.stack.push(PickleValue::Bool(s == "01"));
+            self.stack.push(PickleValue::Bool);
             return Ok(());
         }
 

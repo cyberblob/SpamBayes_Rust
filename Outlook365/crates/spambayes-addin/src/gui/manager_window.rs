@@ -191,8 +191,6 @@ pub struct ManagerWindow {
     general: GeneralTab,
     filtering: FilteringTab,
     training: TrainingTab,
-    #[allow(dead_code)]
-    statistics: StatisticsTab,
     notifications: NotificationsTab,
     calendar: CalendarTab,
     advanced: AdvancedTab,
@@ -315,7 +313,6 @@ impl ManagerWindow {
             general,
             filtering,
             training,
-            statistics,
             notifications,
             calendar,
             advanced,
@@ -640,6 +637,7 @@ impl ManagerWindow {
         config.filter.timer_start_delay = advanced_values.timer_start_delay;
         config.filter.timer_interval = advanced_values.timer_interval;
         config.filter.timer_only_receive_folders = advanced_values.timer_only_receive_folders;
+        config.filter.startup_scan_max_items = advanced_values.startup_scan_max_items;
         config.general.verbose = advanced_values.verbose;
         config.filter.save_spam_info = advanced_values.save_spam_info;
         config.update.check_interval = advanced_values.update_check_interval;
@@ -651,6 +649,8 @@ impl ManagerWindow {
         config.training.rebuild = self.training.rebuild_check.is_active();
         config.training.train_recovered_spam = self.training.train_recovered_spam_check.is_active();
         config.training.train_manual_spam = self.training.train_manual_spam_check.is_active();
+        config.training.roni_mode =
+            crate::gui::tabs::training::roni_mode_from_index(self.training.roni_combo.active());
 
         // 4. Save config to INI file
         config

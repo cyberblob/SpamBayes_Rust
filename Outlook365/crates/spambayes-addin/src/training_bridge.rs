@@ -44,8 +44,7 @@ impl TrainableMessage for MapiTrainableMessage {
     fn get_raw_content(&self) -> Result<Vec<u8>, MsgStoreError> {
         // get_email_rfc2822 requires &mut self for lazy loading.
         // We use unsafe interior mutability since TrainableMessage trait takes &self.
-        let msg_ptr = &self.message as *const spambayes_mapi::Message
-            as *mut spambayes_mapi::Message;
+        let msg_ptr = (&raw const self.message).cast_mut();
         unsafe { (*msg_ptr).get_email_rfc2822() }
     }
 
@@ -248,9 +247,23 @@ pub struct TrainingExecutorBridge {
     logger: Arc<Logger>,
     /// Optional statistics manager.
     statistics: Option<StatisticsManager>,
+    /// Training-protection mode and pool file; `None` leaves the defense off.
+    roni: Option<(spambayes_config::RoniMode, std::path::PathBuf)>,
 }
 
 impl TrainingExecutorBridge {
+    /// Run batches with the given training-protection mode, keeping the
+    /// sample pool in `pool_path`. Without this the defense stays off.
+    #[must_use]
+    pub fn with_roni_mode(
+        mut self,
+        mode: spambayes_config::RoniMode,
+        pool_path: std::path::PathBuf,
+    ) -> Self {
+        self.roni = Some((mode, pool_path));
+        self
+    }
+
     /// Create a new bridge with the shared classifier and storage state.
     pub fn new(
         classifier: Arc<Mutex<Classifier>>,
@@ -265,6 +278,7 @@ impl TrainingExecutorBridge {
             message_db,
             logger,
             statistics,
+            roni: None,
         }
     }
 }
@@ -278,6 +292,10 @@ pub struct BatchOutcome {
     pub new_entries: u32,
     /// Number of messages that failed to process.
     pub errors: u32,
+    /// Number of spam messages rejected by the training-poisoning defense.
+    pub rejected_roni: u32,
+    /// Number of messages skipped because the add-in filtered them as spam.
+    pub skipped_self_filtered: u32,
 }
 
 #[cfg(feature = "gui")]
@@ -303,6 +321,8 @@ impl TrainingExecutor for TrainingExecutorBridge {
             total_processed: r.total_processed,
             new_entries: r.new_entries,
             errors: r.errors,
+            rejected_roni: r.rejected_roni,
+            skipped_self_filtered: r.skipped_self_filtered,
         })
     }
 }
@@ -369,6 +389,9 @@ impl TrainingExecutorBridge {
             Arc::clone(&self.logger),
             self.statistics.clone(),
         );
+        if let Some((mode, pool_path)) = &self.roni {
+            engine.configure_roni(*mode, pool_path);
+        }
 
         // Create progress adapter.
         let mut progress = ProgressAdapter::new(progress_reporter, is_cancelled);
@@ -390,6 +413,8 @@ impl TrainingExecutorBridge {
                 total_processed: result.total_processed,
                 new_entries: result.new_entries,
                 errors: result.errors,
+                rejected_roni: result.rejected_roni,
+                skipped_self_filtered: result.skipped_self_filtered,
             });
         }
 
@@ -409,6 +434,8 @@ impl TrainingExecutorBridge {
             total_processed: result.total_processed,
             new_entries: result.new_entries,
             errors: result.errors,
+            rejected_roni: result.rejected_roni,
+            skipped_self_filtered: result.skipped_self_filtered,
         })
     }
 }

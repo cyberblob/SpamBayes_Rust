@@ -78,7 +78,7 @@ static HELP_DIALOG_STATE: Mutex<Option<HelpDialogState>> = Mutex::new(None);
 /// This function calls Win32 APIs that require valid HWND handles.
 pub fn show_help(parent: HWND, entry: &'static HelpEntry) {
     unsafe {
-        let mut state = HELP_DIALOG_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = HELP_DIALOG_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
 
         // Check if the help dialog is already open and still valid.
         if let Some(ref s) = *state {
@@ -92,10 +92,10 @@ pub fn show_help(parent: HWND, entry: &'static HelpEntry) {
 
         // Create the in-memory dialog template.
         let template = help_dialog_template::create_help_dialog_template();
-        let template_ptr = template.as_ptr() as *const DLGTEMPLATE;
+        let template_ptr = template.as_ptr().cast::<DLGTEMPLATE>();
 
         // Store entry pointer as LPARAM so the dialog proc can retrieve it.
-        let entry_ptr = entry as *const HelpEntry as isize;
+        let entry_ptr = std::ptr::from_ref::<HelpEntry>(entry) as isize;
 
         // Create modeless dialog using the in-memory template.
         let hwnd = CreateDialogIndirectParamW(
@@ -204,7 +204,7 @@ unsafe extern "system" fn help_dlg_proc(
 unsafe fn destroy_help_dialog(hwnd: HWND) {
     let _ = DestroyWindow(hwnd);
 
-    let mut state = HELP_DIALOG_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut state = HELP_DIALOG_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some(s) = state.take() {
         if !s.hfont.is_invalid() {
             let _ = DeleteObject(s.hfont);
@@ -280,6 +280,7 @@ unsafe fn create_bold_font() -> HFONT {
 /// - `3060..=3061` — Notification controls → `NOTIFICATION`
 ///
 /// Returns `None` for unmapped control IDs (no help available).
+#[must_use]
 pub fn help_section_for_control(control_id: u16) -> Option<&'static HelpEntry> {
     use crate::help_content::sections;
 

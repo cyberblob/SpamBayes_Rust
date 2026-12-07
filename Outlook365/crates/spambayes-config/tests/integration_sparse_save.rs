@@ -18,14 +18,14 @@ where
     F: FnOnce() -> R,
 {
     let _lock = ENV_MUTEX.lock().unwrap();
-    let original = std::env::var("APPDATA").ok();
-    unsafe { std::env::set_var("APPDATA", tmp.to_str().unwrap()) };
+    let original = std::env::var("LOCALAPPDATA").ok();
+    unsafe { std::env::set_var("LOCALAPPDATA", tmp.to_str().unwrap()) };
 
     let result = f();
 
     match original {
-        Some(val) => unsafe { std::env::set_var("APPDATA", val) },
-        None => unsafe { std::env::remove_var("APPDATA") },
+        Some(val) => unsafe { std::env::set_var("LOCALAPPDATA", val) },
+        None => unsafe { std::env::remove_var("LOCALAPPDATA") },
     }
     result
 }

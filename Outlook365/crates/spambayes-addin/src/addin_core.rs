@@ -19,6 +19,8 @@ use spambayes_config::ConfigChain;
 use spambayes_core::classifier::Classifier;
 use spambayes_storage::{MmapDbmBackend, StorageBackend};
 
+use std::sync::atomic::{AtomicPtr, Ordering as AtomicOrd};
+
 use crate::error_reporter::ErrorReporter;
 use crate::filter::FilterEngine;
 use crate::logger::Logger;
@@ -55,10 +57,7 @@ const UNSURE_FOLDER_NAMES: &[&str] = &["SpamBayes Junk Suspects", "Junk Suspects
 const TOOLBAR_TIMER_ID: usize = 0x5B01;
 
 /// Stored Application pointer for the button-click polling timer.
-static mut POLL_APP_PTR: *mut c_void = std::ptr::null_mut();
-
-/// Stored Application pointer (unused but cleared in timer proc for safety).
-static mut PENDING_TOOLBAR_APP_PTR: *mut c_void = std::ptr::null_mut();
+static POLL_APP_PTR: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 
 /// Timer ID for button click polling.
 const BUTTON_POLL_TIMER_ID: usize = 0x5B02;
@@ -143,7 +142,7 @@ static FOLDER_SWITCH_TIMER: TimerSlot = TimerSlot::new();
 
 /// Last known folder EntryID for change detection.
 /// SAFETY: Only accessed from the COM STA thread.
-static mut LAST_FOLDER_ENTRY_ID: Option<String> = None;
+static LAST_FOLDER_ENTRY_ID: Mutex<Option<String>> = Mutex::new(None);
 
 /// Timestamp of last cleanup run (epoch seconds) for re-scheduling guard.
 /// Prevents rapid re-fires when config is saved multiple times in succession.
@@ -152,13 +151,34 @@ static CLEANUP_LAST_RUN: std::sync::atomic::AtomicI64 = std::sync::atomic::Atomi
 
 /// Global pointer to the AddinCore instance for timer callbacks.
 /// SAFETY: Only accessed from the COM STA thread.
-static mut GLOBAL_ADDIN_PTR: *mut AddinCore = std::ptr::null_mut();
+/// Set when the startup scan was postponed because a sync was pending.
+static STARTUP_SCAN_PENDING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Run the postponed startup scan, if any. Call after sync is complete and
+/// the sync-pending queue has been drained. STA thread only.
+pub(crate) fn run_deferred_startup_scan() {
+    if !crate::sync_sink::is_sync_complete() {
+        return;
+    }
+    if !STARTUP_SCAN_PENDING.swap(false, AtomicOrd::SeqCst) {
+        return;
+    }
+    let addin = GLOBAL_ADDIN_PTR.load(AtomicOrd::SeqCst);
+    if !addin.is_null() {
+        let addin = unsafe { &*addin };
+        addin.log_info("run_deferred_startup_scan: sync complete, scanning existing items");
+        addin.run_startup_scan();
+    }
+}
+
+static GLOBAL_ADDIN_PTR: AtomicPtr<AddinCore> = AtomicPtr::new(std::ptr::null_mut());
 
 /// Global pointer to the IRibbonUI interface for ribbon invalidation.
 /// Stored during `Ribbon_OnLoad` callback, used to refresh button visibility
 /// when the user switches folders.
 /// SAFETY: Only accessed from the COM STA thread.
-pub static mut GLOBAL_RIBBON_UI: *mut c_void = std::ptr::null_mut();
+pub static GLOBAL_RIBBON_UI: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 
 // ─── MAPI Health Tracking ────────────────────────────────────────────────────
 
@@ -226,7 +246,12 @@ impl MapiHealthState {
 
 /// Global MAPI health state.
 /// SAFETY: Only accessed from the COM STA thread.
-static mut MAPI_HEALTH: MapiHealthState = MapiHealthState::new();
+static MAPI_HEALTH: Mutex<MapiHealthState> = Mutex::new(MapiHealthState::new());
+
+/// Lock the global MAPI health state, recovering from a poisoned lock.
+fn mapi_health() -> std::sync::MutexGuard<'static, MapiHealthState> {
+    MAPI_HEALTH.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
 // ─── Folder ID Cache ─────────────────────────────────────────────────────────
 
@@ -265,7 +290,7 @@ unsafe extern "system" fn button_poll_timer_proc(
 ) {
     use crate::com_invoke::dispatch_get;
 
-    let app_ptr = POLL_APP_PTR;
+    let app_ptr = POLL_APP_PTR.load(AtomicOrd::SeqCst);
     if app_ptr.is_null() {
         return;
     }
@@ -322,8 +347,6 @@ unsafe extern "system" fn toolbar_timer_proc(
     // Kill the timer immediately (one-shot)
     KillTimer(HWND::default(), id_event).ok();
 
-    PENDING_TOOLBAR_APP_PTR = std::ptr::null_mut();
-
     let debug_path = {
         let data_dir = std::env::var("LOCALAPPDATA").unwrap_or_default();
         format!("{data_dir}\\SpamBayes\\addin_debug.log")
@@ -351,15 +374,15 @@ unsafe extern "system" fn toolbar_timer_proc(
     let iid_dispatch = GUID::from_u128(0x00020400_0000_0000_C000_000000000046);
     let mut app_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
     let hr = CoCreateInstance(
-        &outlook_clsid,
+        &raw const outlook_clsid,
         std::ptr::null_mut(),
         4, // CLSCTX_LOCAL_SERVER
-        &iid_dispatch,
+        &raw const iid_dispatch,
         &raw mut app_ptr,
     );
 
     let _ = std::fs::OpenOptions::new().append(true).open(&debug_path)
-        .and_then(|mut f| { use std::io::Write; writeln!(f, "toolbar_timer_proc: CoCreateInstance hr={:#X} ptr={:?}", hr, app_ptr) });
+        .and_then(|mut f| { use std::io::Write; writeln!(f, "toolbar_timer_proc: CoCreateInstance hr={hr:#X} ptr={app_ptr:?}") });
 
     if hr != 0 || app_ptr.is_null() {
         let _ = std::fs::OpenOptions::new().append(true).open(&debug_path)
@@ -376,13 +399,13 @@ unsafe extern "system" fn toolbar_timer_proc(
             let _ = std::fs::OpenOptions::new().append(true).open(&debug_path)
                 .and_then(|mut f| { use std::io::Write; writeln!(f, "toolbar_timer_proc: SUCCESS") });
             // Start button click polling timer
-            POLL_APP_PTR = app_ptr;
+            POLL_APP_PTR.store(app_ptr, AtomicOrd::SeqCst);
             use windows::Win32::UI::WindowsAndMessaging::SetTimer;
             SetTimer(HWND::default(), BUTTON_POLL_TIMER_ID, 200, Some(button_poll_timer_proc));
         }
         Err(e) => {
             let _ = std::fs::OpenOptions::new().append(true).open(&debug_path)
-                .and_then(|mut f| { use std::io::Write; writeln!(f, "toolbar_timer_proc: FAILED: {}", e) });
+                .and_then(|mut f| { use std::io::Write; writeln!(f, "toolbar_timer_proc: FAILED: {e}") });
         }
     }
 }
@@ -412,7 +435,7 @@ unsafe extern "system" fn folder_hook_timer_proc(
     let _ = std::fs::OpenOptions::new().append(true).create(true).open(&debug_path)
         .and_then(|mut f| { use std::io::Write; writeln!(f, "folder_hook_timer_proc: FIRED (build: {})", env!("SPAMBAYES_BUILD_ID")) });
 
-    let addin = GLOBAL_ADDIN_PTR;
+    let addin = GLOBAL_ADDIN_PTR.load(AtomicOrd::SeqCst);
     if addin.is_null() {
         let _ = std::fs::OpenOptions::new().append(true).open(&debug_path)
             .and_then(|mut f| { use std::io::Write; writeln!(f, "folder_hook_timer_proc: GLOBAL_ADDIN_PTR is null") });
@@ -439,19 +462,19 @@ unsafe extern "system" fn folder_switch_timer_proc(
 ) {
     use crate::com_invoke::{dispatch_get, dispatch_get_string};
 
-    let addin = GLOBAL_ADDIN_PTR;
+    let addin = GLOBAL_ADDIN_PTR.load(AtomicOrd::SeqCst);
     if addin.is_null() { return; }
     let addin = &*addin;
 
     // Use POLL_APP_PTR (set by toolbar_timer_proc after CoCreateInstance) 
     // which is more reliable than the stored application pointer.
-    let app_ptr = if !POLL_APP_PTR.is_null() {
-        POLL_APP_PTR
-    } else {
+    let app_ptr = if POLL_APP_PTR.load(AtomicOrd::SeqCst).is_null() {
         match addin.application {
             Some(p) if !p.is_null() => p,
             _ => return,
         }
+    } else {
+        POLL_APP_PTR.load(AtomicOrd::SeqCst)
     };
 
     // Get Application.ActiveExplorer.CurrentFolder.EntryID
@@ -471,7 +494,7 @@ unsafe extern "system" fn folder_switch_timer_proc(
     AddinCore::release_dispatch(explorer);
 
     // Compare with last known folder
-    let last = &raw const LAST_FOLDER_ENTRY_ID;
+    let mut last = LAST_FOLDER_ENTRY_ID.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let changed = match (&*last, &entry_id) {
         (None, Some(_)) => true,
         (Some(old), Some(new)) => old != new,
@@ -480,7 +503,8 @@ unsafe extern "system" fn folder_switch_timer_proc(
     };
 
     if changed {
-        LAST_FOLDER_ENTRY_ID = entry_id;
+        *last = entry_id;
+        drop(last);
         // Invalidate ribbon so getVisible callbacks fire again
         AddinCore::invalidate_ribbon();
     }
@@ -497,7 +521,7 @@ unsafe extern "system" fn manager_watch_timer_proc(
     _id_event: usize,
     _dw_time: u32,
 ) {
-    let addin = GLOBAL_ADDIN_PTR;
+    let addin = GLOBAL_ADDIN_PTR.load(AtomicOrd::SeqCst);
     if addin.is_null() {
         return;
     }
@@ -506,21 +530,18 @@ unsafe extern "system" fn manager_watch_timer_proc(
     // Pick up batch-training requests from the Manager (see training_ipc).
     addin.poll_training_request();
 
-    let manager_exited = match &mut addin.gtk_runtime {
-        Some(child) => {
-            match child.try_wait() {
-                Ok(Some(_status)) => true,  // Process exited
-                Ok(None) => false,          // Still running
-                Err(_) => true,             // Error — treat as exited
-            }
+    let manager_exited = if let Some(child) = &mut addin.gtk_runtime {
+        match child.try_wait() {
+            Ok(Some(_status)) => true,  // Process exited
+            Ok(None) => false,          // Still running
+            Err(_) => true,             // Error — treat as exited
         }
-        None => {
-            // No manager process — kill this timer
+    } else {
+        // No manager process — kill this timer
 
 
-            MANAGER_WATCH_TIMER.kill();
-            return;
-        }
+        MANAGER_WATCH_TIMER.kill();
+        return;
     };
 
     if !manager_exited {
@@ -557,7 +578,7 @@ unsafe extern "system" fn update_check_timer_proc(
 
     UPDATE_CHECK_TIMER.fired(_id_event);
 
-    let addin = GLOBAL_ADDIN_PTR;
+    let addin = GLOBAL_ADDIN_PTR.load(AtomicOrd::SeqCst);
     if addin.is_null() {
         return;
     }
@@ -579,12 +600,7 @@ unsafe extern "system" fn update_check_timer_proc(
     // Spawn a background thread for the HTTP check.
     // This avoids blocking Outlook's UI thread.
     std::thread::spawn(move || {
-        let mut checker = crate::updater::UpdateChecker::new(
-            &config,
-            &data_dir,
-            "default",
-            logger,
-        );
+        let mut checker = crate::updater::UpdateChecker::new(&config, logger);
 
         let result = checker.check_for_update();
 
@@ -597,7 +613,7 @@ unsafe extern "system" fn update_check_timer_proc(
                 release_notes,
             } => {
                 if !checker.was_notified() {
-                    crate::updater::show_update_notification(
+                    let _ = crate::updater::show_update_notification(
                         &current_version,
                         &latest_version,
                         &release_notes,
@@ -613,7 +629,7 @@ unsafe extern "system" fn update_check_timer_proc(
                 download_url,
             } => {
                 if !checker.was_notified() {
-                    crate::updater::show_build_update_notification(
+                    let _ = crate::updater::show_build_update_notification(
                         &version,
                         current_build,
                         latest_build,
@@ -779,7 +795,6 @@ fn cancel_cleanup() {
 
 /// Which implementation performs spam auto-cleanup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)]
 pub(crate) enum CleanupBackend {
     /// Phase 2: background Extended MAPI worker thread.
     Worker,
@@ -857,7 +872,7 @@ fn ensure_cleanup_window() -> isize {
             ..Default::default()
         };
         // Returns 0 if the class already exists; that is fine.
-        let _ = RegisterClassW(&wc);
+        let _ = RegisterClassW(&raw const wc);
         let Ok(hwnd) = CreateWindowExW(
             WINDOW_EX_STYLE(0),
             PCWSTR(class.as_ptr()),
@@ -915,7 +930,7 @@ unsafe fn handle_worker_done(deleted: u32, status: crate::cleanup_worker::Worker
 
 
 
-    let addin = GLOBAL_ADDIN_PTR;
+    let addin = GLOBAL_ADDIN_PTR.load(AtomicOrd::SeqCst);
     if addin.is_null() {
         return;
     }
@@ -1022,7 +1037,7 @@ unsafe extern "system" fn cleanup_timer_proc(
     let has_active_run = CLEANUP_RUN.with(|r| r.borrow().is_some());
     if should_defer_cleanup(has_active_run, crate::sync_sink::is_sync_complete()) {
         CLEANUP_TIMER.arm(CLEANUP_SYNC_RETRY_MS, Some(cleanup_timer_proc));
-        let addin = GLOBAL_ADDIN_PTR;
+        let addin = GLOBAL_ADDIN_PTR.load(AtomicOrd::SeqCst);
         if !addin.is_null() {
             (*addin).log_info("cleanup_timer_proc: waiting for sync to complete, deferring cleanup");
         }
@@ -1037,7 +1052,7 @@ unsafe extern "system" fn cleanup_timer_proc(
     } else if let Some(g) = CleanupRunGuard::try_acquire(&CLEANUP_RUNNING) {
         g
     } else {
-        let addin = GLOBAL_ADDIN_PTR;
+        let addin = GLOBAL_ADDIN_PTR.load(AtomicOrd::SeqCst);
         if !addin.is_null()
             && !CLEANUP_OVERLAP_LOGGED.swap(true, Ordering::Relaxed)
         {
@@ -1056,7 +1071,7 @@ unsafe extern "system" fn cleanup_timer_proc(
         Ordering::Relaxed,
     );
 
-    let addin = GLOBAL_ADDIN_PTR;
+    let addin = GLOBAL_ADDIN_PTR.load(AtomicOrd::SeqCst);
     if addin.is_null() {
         return;
     }
@@ -1067,12 +1082,9 @@ unsafe extern "system" fn cleanup_timer_proc(
         addin.log_info("cleanup_timer_proc: FIRED");
     }
 
-    let config = match &addin.config {
-        Some(c) => c.clone(),
-        None => {
-            addin.log_error("cleanup_timer_proc: no config available, aborting");
-            return;
-        }
+    let config = if let Some(c) = &addin.config { c.clone() } else {
+        addin.log_error("cleanup_timer_proc: no config available, aborting");
+        return;
     };
 
     if !config.filter.spam_auto_cleanup_enabled {
@@ -1111,18 +1123,15 @@ unsafe extern "system" fn cleanup_timer_proc(
         };
     }
 
-    let mut run = match existing {
-        Some(run) => run,
-        None => {
-            addin.log_info(&format!(
-                "cleanup_timer_proc: running (retention={} days, spam_folder_configured={})",
-                config.filter.spam_auto_cleanup_days,
-                config.filter.spam_folder_id.is_some()
-            ));
-            CleanupRun {
-                provider: crate::folder_sink::MapiCleanupProvider::new(addin.application),
-                session: crate::filter::CleanupSession::new(),
-            }
+    let mut run = if let Some(run) = existing { run } else {
+        addin.log_info(&format!(
+            "cleanup_timer_proc: running (retention={} days, spam_folder_configured={})",
+            config.filter.spam_auto_cleanup_days,
+            config.filter.spam_folder_id.is_some()
+        ));
+        CleanupRun {
+            provider: crate::folder_sink::MapiCleanupProvider::new(addin.application),
+            session: crate::filter::CleanupSession::new(),
         }
     };
 
@@ -1156,7 +1165,7 @@ unsafe extern "system" fn cleanup_timer_proc(
             }
         }
         Err(e) => {
-            addin.log_error(&format!("cleanup_timer_proc: cleanup FAILED: {:?}", e));
+            addin.log_error(&format!("cleanup_timer_proc: cleanup FAILED: {e:?}"));
             if let Some(stats) = &addin.statistics {
                 stats.on_cleanup(run.session.deleted);
             }
@@ -1191,7 +1200,7 @@ unsafe extern "system" fn sync_timeout_timer_proc(
         return;
     }
 
-    let addin = GLOBAL_ADDIN_PTR;
+    let addin = GLOBAL_ADDIN_PTR.load(AtomicOrd::SeqCst);
     if !addin.is_null() {
         let addin = &*addin;
         addin.log_info(
@@ -1232,7 +1241,7 @@ unsafe extern "system" fn sync_quiet_timer_proc(
         return;
     }
 
-    let addin = GLOBAL_ADDIN_PTR;
+    let addin = GLOBAL_ADDIN_PTR.load(AtomicOrd::SeqCst);
     if !addin.is_null() {
         let addin = &*addin;
         addin.log_info(&format!(
@@ -1251,7 +1260,6 @@ unsafe extern "system" fn sync_quiet_timer_proc(
 /// Connection mode passed to `OnConnection`.
 #[repr(i32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)]
 pub enum ConnectMode {
     /// Connected on startup.
     Startup = 0,
@@ -1266,7 +1274,6 @@ pub enum ConnectMode {
 /// Disconnection mode passed to `OnDisconnection`.
 #[repr(i32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)]
 pub enum DisconnectMode {
     /// Host is shutting down.
     HostShutdown = 0,
@@ -1278,6 +1285,10 @@ pub enum DisconnectMode {
 
 /// `E_FAIL` (0x80004005)
 const E_FAIL: HRESULT = HRESULT(0x80004005_u32 as i32);
+
+/// Application-defined code (customer bit set, facility 0x4E) used to report a
+/// Spam-button message refused by the training-poisoning defense.
+const RONI_REJECTED_HRESULT: HRESULT = HRESULT(0xA04E_0001_u32 as i32);
 
 // ─── VTable Definition ───────────────────────────────────────────────────────
 
@@ -1437,6 +1448,81 @@ pub struct AddinCore {
     sync_hook: Option<crate::sync_sink::SyncHook>,
     /// GTK4 runtime for native GUI dialogs (None if GTK4 DLLs unavailable).
     gtk_runtime: Option<std::process::Child>,
+    /// Per-message metadata file (classification, training state), shared
+    /// with the training engine. Loaded at startup, saved on training and
+    /// shutdown.
+    message_db_file: Option<Arc<Mutex<spambayes_storage::MmapMessageDb>>>,
+}
+
+/// Lets the training engine use a shared, file-backed message database
+/// while the add-in keeps a handle for loading and saving it.
+struct SharedMessageDb(Arc<Mutex<spambayes_storage::MmapMessageDb>>);
+
+impl spambayes_storage::MessageDatabase for SharedMessageDb {
+    fn load_msg(&self, search_key: &[u8]) -> Option<spambayes_storage::MessageInfo> {
+        self.0.lock().ok().and_then(|d| d.load_msg(search_key))
+    }
+    fn store_msg(&mut self, search_key: &[u8], info: &spambayes_storage::MessageInfo) {
+        if let Ok(mut d) = self.0.lock() {
+            d.store_msg(search_key, info);
+        }
+    }
+    fn remove_msg(&mut self, search_key: &[u8]) {
+        if let Ok(mut d) = self.0.lock() {
+            d.remove_msg(search_key);
+        }
+    }
+}
+
+/// Run `f` against the add-in instance, if one is loaded. STA thread only.
+fn with_addin<R>(f: impl FnOnce(&AddinCore) -> Option<R>) -> Option<R> {
+    let p = GLOBAL_ADDIN_PTR.load(AtomicOrd::SeqCst);
+    if p.is_null() {
+        None
+    } else {
+        f(unsafe { &*p })
+    }
+}
+
+/// Stored metadata for a message, by identity key.
+pub(crate) fn incr_lookup(key: &str) -> Option<spambayes_storage::MessageInfo> {
+    with_addin(|a| a.training_engine.as_ref()?.lookup_message(key.as_bytes()))
+}
+
+/// Remember how a message was classified (for later incremental training).
+pub(crate) fn incr_record(
+    key: &str,
+    classification: spambayes_core::Classification,
+    score_pct: f64,
+    original_folder: Option<spambayes_config::FolderId>,
+) {
+    let _ = with_addin(|a| {
+        a.training_engine.as_ref()?.record_classification(
+            key.as_bytes(), key, classification, score_pct, original_folder,
+        );
+        Some(())
+    });
+}
+
+/// Train one message as spam or ham and persist the result.
+pub(crate) fn incr_train(
+    key: &str,
+    raw: &[u8],
+    display: &str,
+    as_spam: bool,
+) -> Result<(), String> {
+    match with_addin(|a| {
+        let engine = a.training_engine.as_ref()?;
+        let r = engine.train_message_raw(key.as_bytes(), raw, display, as_spam);
+        if r.is_ok() {
+            a.save_message_db();
+        }
+        Some(r)
+    }) {
+        Some(Ok(())) => Ok(()),
+        Some(Err(e)) => Err(e.to_string()),
+        None => Err("training engine not available".to_string()),
+    }
 }
 
 // SAFETY: AddinCore is only accessed from the COM apartment thread (STA).
@@ -1473,6 +1559,7 @@ impl AddinCore {
             folder_hook_state: None,
             sync_hook: None,
             gtk_runtime: None,
+            message_db_file: None,
         });
         // Increment global DLL lock count for this COM object.
         dll_add_ref();
@@ -1696,7 +1783,7 @@ impl AddinCore {
 
                             let app_variant_base = (params.rgvarg as *const u8)
                                 .add(3 * VARIANT_SIZE);
-                            let data_ptr = app_variant_base.add(8) as *const *mut c_void;
+                            let data_ptr = app_variant_base.add(8).cast::<*mut c_void>();
                             app_ptr = *data_ptr;
                         }
                     }
@@ -1708,7 +1795,7 @@ impl AddinCore {
                         let qi_fn: unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT =
                             std::mem::transmute(*vtbl);
                         let mut disp_ptr: *mut c_void = std::ptr::null_mut();
-                        let hr = qi_fn(app_ptr, &iid_idispatch, &raw mut disp_ptr);
+                        let hr = qi_fn(app_ptr, &raw const iid_idispatch, &raw mut disp_ptr);
                         if hr.is_ok() && !disp_ptr.is_null() {
                             app_ptr = disp_ptr;
                         }
@@ -1720,7 +1807,7 @@ impl AddinCore {
                     let data_dir = std::env::var("LOCALAPPDATA").unwrap_or_default();
                     let debug_path = format!("{data_dir}\\SpamBayes\\addin_debug.log");
                     let _ = std::fs::OpenOptions::new().create(true).append(true).open(&debug_path)
-                        .and_then(|mut f| { use std::io::Write; writeln!(f, "Button CLICK received! args={}", arg_count) });
+                        .and_then(|mut f| { use std::io::Write; writeln!(f, "Button CLICK received! args={arg_count}") });
 
                     Self::launch_manager();
                     S_OK
@@ -1747,7 +1834,7 @@ impl AddinCore {
                 let data_dir = std::env::var("LOCALAPPDATA").unwrap_or_default();
                 let debug_path = format!("{data_dir}\\SpamBayes\\addin_debug.log");
                 let _ = std::fs::OpenOptions::new().create(true).append(true).open(&debug_path)
-                    .and_then(|mut f| { use std::io::Write; writeln!(f, "Invoke: dispid={}", disp_id_member) });
+                    .and_then(|mut f| { use std::io::Write; writeln!(f, "Invoke: dispid={disp_id_member}") });
 
                 match disp_id_member {
                     100 => {
@@ -1756,18 +1843,18 @@ impl AddinCore {
                             let xml = Self::get_ribbon_xml();
                             // Write VARIANT { vt: VT_BSTR(8), data: BSTR ptr }
                             // VARIANT on 64-bit: [vt:2][pad:6][data:8] = 16 usable bytes at minimum
-                            let var_ptr = _p_var_result as *mut u8;
+                            let var_ptr = _p_var_result.cast::<u8>();
                             // Set vt = VT_BSTR (8)
-                            *(var_ptr as *mut u16) = 8;
+                            *var_ptr.cast::<u16>() = 8;
                             // Zero reserved fields
-                            *(var_ptr.add(2) as *mut u16) = 0;
-                            *(var_ptr.add(4) as *mut u16) = 0;
-                            *(var_ptr.add(6) as *mut u16) = 0;
+                            *var_ptr.add(2).cast::<u16>() = 0;
+                            *var_ptr.add(4).cast::<u16>() = 0;
+                            *var_ptr.add(6).cast::<u16>() = 0;
                             // Allocate BSTR and store at offset 8
                             extern "system" { fn SysAllocString(psz: *const u16) -> *mut u16; }
                             let wide: Vec<u16> = xml.encode_utf16().chain(std::iter::once(0)).collect();
                             let bstr = SysAllocString(wide.as_ptr());
-                            *(var_ptr.add(8) as *mut *mut u16) = bstr;
+                            *var_ptr.add(8).cast::<*mut u16>() = bstr;
                         }
                         S_OK
                     }
@@ -1775,18 +1862,18 @@ impl AddinCore {
                         // OnSpamClick
                         let _ = std::fs::OpenOptions::new().create(true).append(true).open(&debug_path)
                             .and_then(|mut f| { use std::io::Write; writeln!(f, "RIBBON: OnSpamClick!") });
-                        // TODO: implement spam training
+                        Self::train_selected_as_spam();
                         S_OK
                     }
                     102 => {
                         // OnNotSpamClick
                         let _ = std::fs::OpenOptions::new().create(true).append(true).open(&debug_path)
                             .and_then(|mut f| { use std::io::Write; writeln!(f, "RIBBON: OnNotSpamClick!") });
-                        // TODO: implement ham recovery
+                        Self::train_selected_as_ham();
                         S_OK
                     }
                     103 => {
-                        // OnManagerClick - launch the tkinter manager
+                        // OnManagerClick - launch the GTK manager
                         let _ = std::fs::OpenOptions::new().create(true).append(true).open(&debug_path)
                             .and_then(|mut f| { use std::io::Write; writeln!(f, "RIBBON: OnManagerClick!") });
                         Self::launch_manager();
@@ -1807,18 +1894,18 @@ impl AddinCore {
                             if dp.c_args > 0 && !dp.rgvarg.is_null() {
                                 // The VARIANT at offset 0: VT_DISPATCH (9) with the IRibbonUI ptr at offset 8
                                 let var_ptr = dp.rgvarg as *const u8;
-                                let vt = *(var_ptr as *const u16);
+                                let vt = *var_ptr.cast::<u16>();
                                 if vt == 9 || vt == 13 { // VT_DISPATCH or VT_UNKNOWN
-                                    let ribbon_ptr = *(var_ptr.add(8) as *const *mut c_void);
+                                    let ribbon_ptr = *var_ptr.add(8).cast::<*mut c_void>();
                                     if !ribbon_ptr.is_null() {
                                         // AddRef on the ribbon UI
                                         let vtbl = *(ribbon_ptr as *const *const usize);
                                         let addref_fn: unsafe extern "system" fn(*mut c_void) -> u32 =
                                             std::mem::transmute(*vtbl.add(1));
                                         addref_fn(ribbon_ptr);
-                                        GLOBAL_RIBBON_UI = ribbon_ptr;
+                                        GLOBAL_RIBBON_UI.store(ribbon_ptr, AtomicOrd::SeqCst);
                                         let _ = std::fs::OpenOptions::new().create(true).append(true).open(&debug_path)
-                                            .and_then(|mut f| { use std::io::Write; writeln!(f, "Ribbon_OnLoad: stored IRibbonUI={:?}", ribbon_ptr) });
+                                            .and_then(|mut f| { use std::io::Write; writeln!(f, "Ribbon_OnLoad: stored IRibbonUI={ribbon_ptr:?}") });
                                     }
                                 }
                             }
@@ -1828,9 +1915,9 @@ impl AddinCore {
                     105 | 106 => {
                         // GetSpamEnabled / GetNotSpamEnabled - return True
                         if !_p_var_result.is_null() {
-                            let result = &mut *(_p_var_result as *mut [u8; 24]);
+                            let result = &mut *_p_var_result.cast::<[u8; 24]>();
                             result[0] = 11; result[1] = 0; // VT_BOOL
-                            let bool_slot = &mut *(result.as_mut_ptr().add(8) as *mut i16);
+                            let bool_slot = &mut *result.as_mut_ptr().add(8).cast::<i16>();
                             *bool_slot = -1; // VARIANT_TRUE
                         }
                         S_OK
@@ -1839,9 +1926,9 @@ impl AddinCore {
                         // GetNotSpamVisible: visible when in spam folder or unsure folder
                         let visible = Self::is_in_spam_or_unsure_folder();
                         if !_p_var_result.is_null() {
-                            let result = &mut *(_p_var_result as *mut [u8; 24]);
+                            let result = &mut *_p_var_result.cast::<[u8; 24]>();
                             result[0] = 11; result[1] = 0; // VT_BOOL
-                            let bool_slot = &mut *(result.as_mut_ptr().add(8) as *mut i16);
+                            let bool_slot = &mut *result.as_mut_ptr().add(8).cast::<i16>();
                             *bool_slot = if visible { -1 } else { 0 };
                         }
                         S_OK
@@ -1850,10 +1937,10 @@ impl AddinCore {
                         // GetSpamVisible: visible when NOT in spam folder (but ok in unsure)
                         let in_spam = Self::is_in_spam_folder_only();
                         if !_p_var_result.is_null() {
-                            let result = &mut *(_p_var_result as *mut [u8; 24]);
+                            let result = &mut *_p_var_result.cast::<[u8; 24]>();
                             result[0] = 11; result[1] = 0; // VT_BOOL
-                            let bool_slot = &mut *(result.as_mut_ptr().add(8) as *mut i16);
-                            *bool_slot = if !in_spam { -1 } else { 0 };
+                            let bool_slot = &mut *result.as_mut_ptr().add(8).cast::<i16>();
+                            *bool_slot = if in_spam { 0 } else { -1 };
                         }
                         S_OK
                     }
@@ -1877,7 +1964,7 @@ impl AddinCore {
         let data_dir = std::env::var("LOCALAPPDATA").unwrap_or_default();
         let debug_path = format!("{data_dir}\\SpamBayes\\addin_debug.log");
         let _ = std::fs::OpenOptions::new().create(true).append(true).open(&debug_path)
-            .and_then(|mut f| { use std::io::Write; writeln!(f, "on_connection_raw (VTABLE): app={:?}", application) });
+            .and_then(|mut f| { use std::io::Write; writeln!(f, "on_connection_raw (VTABLE): app={application:?}") });
 
         let addin = &mut *this.cast::<AddinCore>();
         addin.handle_on_connection(application)
@@ -1951,7 +2038,7 @@ impl AddinCore {
             .open(&debug_path)
             .and_then(|mut f| {
                 use std::io::Write;
-                writeln!(f, "OnConnection: Application stored, ptr={:?}", application)
+                writeln!(f, "OnConnection: Application stored, ptr={application:?}")
             });
 
         // Initialize the logger first so all subsequent operations can log.
@@ -2123,7 +2210,7 @@ impl AddinCore {
         self.folder_hook_state = None;
 
         // Clear global pointer.
-        unsafe { GLOBAL_ADDIN_PTR = std::ptr::null_mut(); }
+        GLOBAL_ADDIN_PTR.store(std::ptr::null_mut(), AtomicOrd::SeqCst);
 
         // Release training engine.
         self.log_verbose("OnDisconnection: releasing training engine");
@@ -2249,7 +2336,7 @@ impl AddinCore {
             // Store self pointer for the timer callback.
             // SAFETY: AddinCore lives for the duration of the Outlook session.
             // The pointer is only accessed from the STA thread.
-            GLOBAL_ADDIN_PTR = self as *mut AddinCore;
+            GLOBAL_ADDIN_PTR.store(std::ptr::from_mut::<AddinCore>(self), AtomicOrd::SeqCst);
             SetTimer(HWND::default(), FOLDER_HOOK_TIMER_ID, 2500, Some(folder_hook_timer_proc));
             // Start folder-switch polling timer for dynamic ribbon button visibility.
             // Fires every 500ms to detect folder navigation and invalidate the ribbon.
@@ -2268,7 +2355,7 @@ impl AddinCore {
         // This gives Outlook time to fully initialize before we make network calls.
         // Guard against multiple OnStartupComplete invocations so we never arm
         // more than one update-check timer (each would spawn its own dialog).
-        if self.config.as_ref().map_or(true, |c| c.update.enabled) {
+        if self.config.as_ref().is_none_or(|c| c.update.enabled) {
             use std::sync::atomic::Ordering;
             if UPDATE_CHECK_SCHEDULED
                 .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -2288,7 +2375,7 @@ impl AddinCore {
         // Schedule deferred spam auto-cleanup (fires 15 seconds after startup).
         // Gives folder hooks time to connect before scanning the spam folder.
         // Only schedules if BOTH the master filter is enabled AND cleanup is enabled.
-        if self.config.as_ref().map_or(false, |c| c.filter.enabled && c.filter.spam_auto_cleanup_enabled) {
+        if self.config.as_ref().is_some_and(|c| c.filter.enabled && c.filter.spam_auto_cleanup_enabled) {
             let days = self.config.as_ref().map_or(30, |c| c.filter.spam_auto_cleanup_days);
             unsafe {
 
@@ -2296,8 +2383,7 @@ impl AddinCore {
                 CLEANUP_TIMER.arm(15_000, Some(cleanup_timer_proc));
             }
             self.log_info(&format!(
-                "OnStartupComplete: Spam auto-cleanup timer scheduled (15s delay, retention={} days)",
-                days
+                "OnStartupComplete: Spam auto-cleanup timer scheduled (15s delay, retention={days} days)"
             ));
         } else {
             self.log_info("OnStartupComplete: Spam auto-cleanup is DISABLED, timer not scheduled");
@@ -2331,9 +2417,9 @@ impl AddinCore {
             UPDATE_CHECK_TIMER.kill();
             cancel_cleanup();
             // Release the IRibbonUI reference
-            if !GLOBAL_RIBBON_UI.is_null() {
-                Self::release_dispatch(GLOBAL_RIBBON_UI);
-                GLOBAL_RIBBON_UI = std::ptr::null_mut();
+            if !GLOBAL_RIBBON_UI.load(AtomicOrd::SeqCst).is_null() {
+                Self::release_dispatch(GLOBAL_RIBBON_UI.load(AtomicOrd::SeqCst));
+                GLOBAL_RIBBON_UI.store(std::ptr::null_mut(), AtomicOrd::SeqCst);
             }
         }
 
@@ -2352,6 +2438,7 @@ impl AddinCore {
     /// Return the Ribbon XML for the SpamBayes ribbon group.
     ///
     /// Called by Outlook via IRibbonExtensibility::GetCustomUI.
+    #[must_use]
     pub fn get_ribbon_xml() -> String {
         r#"<customUI xmlns="http://schemas.microsoft.com/office/2009/07/customui"
   onLoad="Ribbon_OnLoad"
@@ -2442,20 +2529,17 @@ impl AddinCore {
     /// **Validates: Requirements 14.1, 14.2, 14.3**
     pub fn launch_manager() {
         unsafe {
-            if GLOBAL_ADDIN_PTR.is_null() {
+            if GLOBAL_ADDIN_PTR.load(AtomicOrd::SeqCst).is_null() {
                 return;
             }
-            let addin = &mut *GLOBAL_ADDIN_PTR;
+            let addin = &mut *GLOBAL_ADDIN_PTR.load(AtomicOrd::SeqCst);
 
             // Get config for building ManagerState.
-            let config = match &addin.config {
-                Some(c) => c.clone(),
-                None => {
-                    Self::show_win32_error(
-                        "Configuration not loaded. Cannot open the manager.",
-                    );
-                    return;
-                }
+            let config = if let Some(c) = &addin.config { c.clone() } else {
+                Self::show_win32_error(
+                    "Configuration not loaded. Cannot open the manager.",
+                );
+                return;
             };
 
             let _state = ManagerState::from_config(&config);
@@ -2463,26 +2547,23 @@ impl AddinCore {
             let _profile_name = addin.get_mapi_profile_name()
                 .unwrap_or_else(|| "default".to_string());
 
-            match &mut addin.gtk_runtime {
-                Some(child) => {
-                    // Check if the process is still running
-                    match child.try_wait() {
-                        Ok(Some(_status)) => {
-                            // Process has exited — clear it and launch a new one
-                            addin.gtk_runtime = None;
-                        }
-                        Ok(None) => {
-                            // Still running — don't launch another
-                            log::info!("Manager already running, ignoring duplicate request.");
-                            return;
-                        }
-                        Err(_) => {
-                            // Error checking status — clear and re-launch
-                            addin.gtk_runtime = None;
-                        }
+            if let Some(child) = &mut addin.gtk_runtime {
+                // Check if the process is still running
+                match child.try_wait() {
+                    Ok(Some(_status)) => {
+                        // Process has exited — clear it and launch a new one
+                        addin.gtk_runtime = None;
+                    }
+                    Ok(None) => {
+                        // Still running — don't launch another
+                        log::info!("Manager already running, ignoring duplicate request.");
+                        return;
+                    }
+                    Err(_) => {
+                        // Error checking status — clear and re-launch
+                        addin.gtk_runtime = None;
                     }
                 }
-                None => {}
             }
 
             // Launch spambayes_manager.exe alongside the DLL.
@@ -2557,24 +2638,24 @@ impl AddinCore {
         let label = if is_spam { "spam" } else { "ham" };
 
         let _ = std::fs::OpenOptions::new().create(true).append(true).open(&debug_path)
-            .and_then(|mut f| { use std::io::Write; writeln!(f, "train_as_{}: entering", label) });
+            .and_then(|mut f| { use std::io::Write; writeln!(f, "train_as_{label}: entering") });
 
-        if GLOBAL_ADDIN_PTR.is_null() {
+        if GLOBAL_ADDIN_PTR.load(AtomicOrd::SeqCst).is_null() {
             let _ = std::fs::OpenOptions::new().create(true).append(true).open(&debug_path)
-                .and_then(|mut f| { use std::io::Write; writeln!(f, "train_as_{}: GLOBAL_ADDIN_PTR is null", label) });
+                .and_then(|mut f| { use std::io::Write; writeln!(f, "train_as_{label}: GLOBAL_ADDIN_PTR is null") });
             return;
         }
-        let addin = &*GLOBAL_ADDIN_PTR;
+        let addin = &*GLOBAL_ADDIN_PTR.load(AtomicOrd::SeqCst);
 
         // Gate: do not train or move when filtering is disabled.
         // Without active folder hooks, Exchange server-side rules can move
         // the message back to the watched folder and nothing will catch the
         // bounce-back, causing user confusion.
-        let filter_enabled = addin.config.as_ref().map_or(false, |c| c.filter.enabled);
+        let filter_enabled = addin.config.as_ref().is_some_and(|c| c.filter.enabled);
         if !filter_enabled {
             let _ = std::fs::OpenOptions::new().create(true).append(true).open(&debug_path)
                 .and_then(|mut f| { use std::io::Write; writeln!(f,
-                    "train_as_{}: BLOCKED — filter.enabled is false, cannot score/move", label
+                    "train_as_{label}: BLOCKED — filter.enabled is false, cannot score/move"
                 ) });
             // Warn the user that SpamBayes filtering must be enabled first.
             {
@@ -2595,17 +2676,17 @@ impl AddinCore {
             return;
         }
 
-        let app_ptr = if !POLL_APP_PTR.is_null() {
-            POLL_APP_PTR
-        } else {
+        let app_ptr = if POLL_APP_PTR.load(AtomicOrd::SeqCst).is_null() {
             match addin.application {
                 Some(p) if !p.is_null() => p,
                 _ => {
                     let _ = std::fs::OpenOptions::new().create(true).append(true).open(&debug_path)
-                        .and_then(|mut f| { use std::io::Write; writeln!(f, "train_as_{}: no application ptr", label) });
+                        .and_then(|mut f| { use std::io::Write; writeln!(f, "train_as_{label}: no application ptr") });
                     return;
                 }
             }
+        } else {
+            POLL_APP_PTR.load(AtomicOrd::SeqCst)
         };
 
         // Get Explorer and Selection
@@ -2613,7 +2694,7 @@ impl AddinCore {
             Ok(p) if !p.is_null() => p,
             _ => {
                 let _ = std::fs::OpenOptions::new().create(true).append(true).open(&debug_path)
-                    .and_then(|mut f| { use std::io::Write; writeln!(f, "train_as_{}: no ActiveExplorer", label) });
+                    .and_then(|mut f| { use std::io::Write; writeln!(f, "train_as_{label}: no ActiveExplorer") });
                 return;
             }
         };
@@ -2621,7 +2702,7 @@ impl AddinCore {
             Ok(p) if !p.is_null() => p,
             _ => {
                 let _ = std::fs::OpenOptions::new().create(true).append(true).open(&debug_path)
-                    .and_then(|mut f| { use std::io::Write; writeln!(f, "train_as_{}: no Selection", label) });
+                    .and_then(|mut f| { use std::io::Write; writeln!(f, "train_as_{label}: no Selection") });
                 Self::release_dispatch(explorer); return;
             }
         };
@@ -2630,7 +2711,7 @@ impl AddinCore {
         let count = Self::get_selection_count(selection);
 
         let _ = std::fs::OpenOptions::new().create(true).append(true).open(&debug_path)
-            .and_then(|mut f| { use std::io::Write; writeln!(f, "train_as_{}: selection count={}", label, count) });
+            .and_then(|mut f| { use std::io::Write; writeln!(f, "train_as_{label}: selection count={count}") });
 
         if count == 0 {
             Self::release_dispatch(selection);
@@ -2639,17 +2720,14 @@ impl AddinCore {
         }
 
         let _ = std::fs::OpenOptions::new().create(true).append(true).open(&debug_path)
-            .and_then(|mut f| { use std::io::Write; writeln!(f, "train_as_{}: {} message(s)", label, count) });
+            .and_then(|mut f| { use std::io::Write; writeln!(f, "train_as_{label}: {count} message(s)") });
 
         // Get the destination folder ID from config
         let dest_folder_id = {
-            let config = match &addin.config {
-                Some(c) => c,
-                None => {
-                    Self::release_dispatch(selection);
-                    Self::release_dispatch(explorer);
-                    return;
-                }
+            let config = if let Some(c) = &addin.config { c } else {
+                Self::release_dispatch(selection);
+                Self::release_dispatch(explorer);
+                return;
             };
             if is_spam {
                 config.filter.spam_folder_id.clone()
@@ -2669,7 +2747,7 @@ impl AddinCore {
                 Ok(p) if !p.is_null() => p,
                 _ => {
                     let _ = std::fs::OpenOptions::new().create(true).append(true).open(&debug_path)
-                        .and_then(|mut f| { use std::io::Write; writeln!(f, "train_as_{}: Item({}) failed", label, i) });
+                        .and_then(|mut f| { use std::io::Write; writeln!(f, "train_as_{label}: Item({i}) failed") });
                     continue;
                 }
             };
@@ -2692,7 +2770,7 @@ impl AddinCore {
                         c.push_str("\r\n\r\n");
                     } else {
                         let subj = dispatch_get_string(item, "Subject").unwrap_or_default();
-                        c.push_str(&format!("Subject: {}\r\n\r\n", subj));
+                        c.push_str(&format!("Subject: {subj}\r\n\r\n"));
                     }
                     c.push_str(&body);
                     let _ = std::fs::OpenOptions::new().create(true).append(true).open(&debug_path)
@@ -2700,6 +2778,34 @@ impl AddinCore {
                     c.into_bytes()
                 }
             };
+
+            // Training-poisoning defense (lenient/strict only; a no-op when
+            // disabled). A rejected Spam-button message is neither learned nor
+            // moved, and the user is told through the error reporter.
+            if is_spam {
+                if let Some(engine) = &addin.training_engine {
+                    let subject = dispatch_get_string(item, "Subject").unwrap_or_default();
+                    if let Err(crate::train::TrainError::RejectedByRoni(reason)) =
+                        engine.check_explicit_spam(&message_bytes, &subject)
+                    {
+                        let _ = std::fs::OpenOptions::new().create(true).append(true).open(&debug_path)
+                            .and_then(|mut f| { use std::io::Write; writeln!(f,
+                                "train_as_spam: rejected by training protection ({reason}), message stays in place"
+                            ) });
+                        addin.error_reporter.report_once(
+                            RONI_REJECTED_HRESULT,
+                            &format!(
+                                "SpamBayes did not learn this message as spam because it \
+                                 looks like a training-poisoning attempt ({reason}).\n\n\
+                                 The message was left where it is. You can change \
+                                 \"Training protection (RONI)\" in the SpamBayes Manager."
+                            ),
+                        );
+                        Self::release_dispatch(item);
+                        continue;
+                    }
+                }
+            }
 
             // Tokenize and train
             if let Some(classifier_arc) = &addin.classifier {
@@ -2710,13 +2816,18 @@ impl AddinCore {
                         .and_then(|mut f| { use std::io::Write; writeln!(f, "train_as_{}: {} tokens, training...", label, tokens.len()) });
                     classifier.learn(tokens.into_iter(), is_spam);
                     trained_count += 1;
+                    if is_spam {
+                        if let Some(engine) = &addin.training_engine {
+                            engine.note_explicit_spam_accepted(&message_bytes);
+                        }
+                    }
                 } else {
                     let _ = std::fs::OpenOptions::new().create(true).append(true).open(&debug_path)
-                        .and_then(|mut f| { use std::io::Write; writeln!(f, "train_as_{}: classifier lock failed", label) });
+                        .and_then(|mut f| { use std::io::Write; writeln!(f, "train_as_{label}: classifier lock failed") });
                 }
             } else {
                 let _ = std::fs::OpenOptions::new().create(true).append(true).open(&debug_path)
-                    .and_then(|mut f| { use std::io::Write; writeln!(f, "train_as_{}: no classifier", label) });
+                    .and_then(|mut f| { use std::io::Write; writeln!(f, "train_as_{label}: no classifier") });
             }
 
             // Move to destination folder (spam folder for spam, watch folder for ham)
@@ -2739,7 +2850,7 @@ impl AddinCore {
             } else {
                 let _ = std::fs::OpenOptions::new().create(true).append(true).open(&debug_path)
                     .and_then(|mut f| { use std::io::Write; writeln!(f,
-                        "train_as_{}: NO destination folder configured, message stays in place", label
+                        "train_as_{label}: NO destination folder configured, message stays in place"
                     ) });
             }
 
@@ -2753,7 +2864,7 @@ impl AddinCore {
         if trained_count > 0 {
             addin.save_dirty_data();
             let _ = std::fs::OpenOptions::new().create(true).append(true).open(&debug_path)
-                .and_then(|mut f| { use std::io::Write; writeln!(f, "train_as_{}: trained {} message(s), saved", label, trained_count) });
+                .and_then(|mut f| { use std::io::Write; writeln!(f, "train_as_{label}: trained {trained_count} message(s), saved") });
         }
 
         // Invalidate ribbon so button visibility updates
@@ -2781,17 +2892,17 @@ impl AddinCore {
             let _ = std::fs::OpenOptions::new().create(true).append(true).open(&debug_path)
                 .and_then(|mut f| { use std::io::Write; writeln!(f, "show_clues: start") });
 
-            if GLOBAL_ADDIN_PTR.is_null() { return; }
-            let addin = &*GLOBAL_ADDIN_PTR;
+            if GLOBAL_ADDIN_PTR.load(AtomicOrd::SeqCst).is_null() { return; }
+            let addin = &*GLOBAL_ADDIN_PTR.load(AtomicOrd::SeqCst);
 
             // Get Application pointer.
-            let app_ptr = if !POLL_APP_PTR.is_null() {
-                POLL_APP_PTR
-            } else {
+            let app_ptr = if POLL_APP_PTR.load(AtomicOrd::SeqCst).is_null() {
                 match addin.application {
                     Some(p) if !p.is_null() => p,
                     _ => return,
                 }
+            } else {
+                POLL_APP_PTR.load(AtomicOrd::SeqCst)
             };
 
             // Application.ActiveExplorer
@@ -2847,7 +2958,7 @@ impl AddinCore {
                             content.push_str(&hdrs);
                             content.push_str("\r\n\r\n");
                         } else {
-                            content.push_str(&format!("Subject: {}\r\n\r\n", subject));
+                            content.push_str(&format!("Subject: {subject}\r\n\r\n"));
                         }
                         content.push_str(&body);
                         content.into_bytes()
@@ -2912,7 +3023,7 @@ impl AddinCore {
 
                                 // Log probability for first 5 matched tokens
                                 let mut prob_logged = 0;
-                                for tok in unique.iter() {
+                                for tok in &unique {
                                     if prob_logged >= 5 { break; }
                                     if let Some(wi) = word_info.get(*tok) {
                                         let prob = classifier.probability(wi);
@@ -2948,7 +3059,7 @@ impl AddinCore {
                                 .and_then(|mut f| { use std::io::Write; writeln!(f,
                                     "show_clues: score={:.6}, clues_count={}",
                                     result.probability,
-                                    result.clues.as_ref().map_or(0, |c| c.len())
+                                    result.clues.as_ref().map_or(0, std::vec::Vec::len)
                                 ) });
 
                             // Gather per-token ham/spam counts from classifier
@@ -3023,7 +3134,7 @@ impl AddinCore {
                         }
                         Err(e) => {
                             let _ = std::fs::OpenOptions::new().create(true).append(true).open(&debug_path)
-                                .and_then(|mut f| { use std::io::Write; writeln!(f, "show_clues: spawn failed: {}", e) });
+                                .and_then(|mut f| { use std::io::Write; writeln!(f, "show_clues: spawn failed: {e}") });
                             // Fallback to MessageBox if the subprocess can't be launched.
                             let truncated: String = clues_text.chars().take(2000).collect();
                             Self::show_win32_info(&truncated);
@@ -3031,7 +3142,7 @@ impl AddinCore {
                     }
                 } else {
                     let _ = std::fs::OpenOptions::new().create(true).append(true).open(&debug_path)
-                        .and_then(|mut f| { use std::io::Write; writeln!(f, "show_clues: clues exe not found at {:?}", clues_exe) });
+                        .and_then(|mut f| { use std::io::Write; writeln!(f, "show_clues: clues exe not found at {clues_exe:?}") });
                     // Fallback to MessageBox
                     let truncated: String = clues_text.chars().take(2000).collect();
                     Self::show_win32_info(&truncated);
@@ -3075,7 +3186,7 @@ impl AddinCore {
         // Resolve "GetProperty" DISPID via IDispatch::GetIDsOfNames
         let method_name = "GetProperty";
         let wide_name: Vec<u16> = method_name.encode_utf16().chain(std::iter::once(0)).collect();
-        let mut name_ptr = wide_name.as_ptr() as *mut u16;
+        let mut name_ptr = wide_name.as_ptr().cast_mut();
         let mut dispid: i32 = 0;
 
         let vtbl = *(prop_accessor as *const *const usize);
@@ -3086,10 +3197,10 @@ impl AddinCore {
         let hr = get_ids_fn(
             prop_accessor,
             &GUID::from_u128(0),
-            &mut name_ptr,
+            &raw mut name_ptr,
             1,
             0,
-            &mut dispid,
+            &raw mut dispid,
         );
         if hr.0 != 0 { return None; }
 
@@ -3107,7 +3218,7 @@ impl AddinCore {
         #[repr(C)]
         struct RawVariant { vt: u16, _pad: [u16; 3], data: [u8; 16] }
         let mut arg_variant = RawVariant { vt: 8, _pad: [0; 3], data: [0; 16] }; // VT_BSTR = 8
-        *(arg_variant.data.as_mut_ptr() as *mut *mut u16) = bstr;
+        *arg_variant.data.as_mut_ptr().cast::<*mut u16>() = bstr;
 
         // DISPPARAMS with one arg
         #[repr(C)]
@@ -3118,7 +3229,7 @@ impl AddinCore {
             c_named_args: u32,
         }
         let mut params = RawDispParams {
-            rgvarg: &mut arg_variant,
+            rgvarg: &raw mut arg_variant,
             rgdispid_named: ptr::null_mut(),
             c_args: 1,
             c_named_args: 0,
@@ -3138,10 +3249,10 @@ impl AddinCore {
             &GUID::from_u128(0),
             0,
             1 | 2, // DISPATCH_METHOD | DISPATCH_PROPERTYGET
-            &mut params,
-            &mut result_variant,
+            &raw mut params,
+            &raw mut result_variant,
             ptr::null_mut(),
-            ptr::null_mut() as *mut u32,
+            ptr::null_mut::<u32>(),
         );
 
         SysFreeString(bstr);
@@ -3150,15 +3261,15 @@ impl AddinCore {
 
         // Extract BSTR from result
         if result_variant.vt == 8 { // VT_BSTR
-            let result_bstr = *(result_variant.data.as_ptr() as *const *const u16);
+            let result_bstr = *result_variant.data.as_ptr().cast::<*const u16>();
             if result_bstr.is_null() { return Some(String::new()); }
             // Read BSTR length from prefix
-            let len_ptr = (result_bstr as *const u8).sub(4) as *const u32;
+            let len_ptr = result_bstr.cast::<u8>().sub(4).cast::<u32>();
             let byte_len = *len_ptr as usize;
             let char_len = byte_len / 2;
             let slice = std::slice::from_raw_parts(result_bstr, char_len);
             let s = String::from_utf16_lossy(slice);
-            SysFreeString(result_bstr as *mut u16);
+            SysFreeString(result_bstr.cast_mut());
             Some(s)
         } else {
             None
@@ -3194,13 +3305,13 @@ impl AddinCore {
         };
 
         // Header — matches Python's "Combined Score: X% (raw)"
-        text.push_str(&format!("Subject: {}\n", subject));
+        text.push_str(&format!("Subject: {subject}\n"));
         text.push_str(&format!("=== Combined Score: {}% ({:.6}) ===\n\n",
             Self::format_score_pct(score_pct), probability));
 
-        text.push_str(&format!("Classification: {}\n", classification));
-        text.push_str(&format!("# ham trained on: {}\n", nham));
-        text.push_str(&format!("# spam trained on: {}\n\n", nspam));
+        text.push_str(&format!("Classification: {classification}\n"));
+        text.push_str(&format!("# ham trained on: {nham}\n"));
+        text.push_str(&format!("# spam trained on: {nspam}\n\n"));
 
         // Significant tokens table — matches Python's column format:
         // "token                               spamprob         #ham  #spam"
@@ -3240,7 +3351,7 @@ impl AddinCore {
         }
 
         // Total tokens in message
-        text.push_str(&format!("\n{} unique tokens in message\n", total_tokens));
+        text.push_str(&format!("\n{total_tokens} unique tokens in message\n"));
 
         text
     }
@@ -3249,9 +3360,9 @@ impl AddinCore {
     /// matching the Python `FormatScorePercent`.
     fn format_score_pct(score_pct: f64) -> String {
         if score_pct < 0.01 {
-            format!("{:.4}", score_pct)
+            format!("{score_pct:.4}")
         } else if score_pct < 1.0 {
-            format!("{:.2}", score_pct)
+            format!("{score_pct:.2}")
         } else {
             format!("{}", score_pct.round() as i64)
         }
@@ -3261,15 +3372,15 @@ impl AddinCore {
     /// matching the Python `FormatInternalScore`.
     fn format_internal_score(score: f64) -> String {
         if score < 1e-9 {
-            format!("{:.2e}", score)
+            format!("{score:.2e}")
         } else if score < 0.000001 {
-            format!("{:.9}", score)
+            format!("{score:.9}")
         } else if score < 0.0001 {
-            format!("{:.6}", score)
+            format!("{score:.6}")
         } else if score > 0.9999 {
-            format!("{:.6}", score)
+            format!("{score:.6}")
         } else {
-            format!("{:.4}", score)
+            format!("{score:.4}")
         }
     }
 
@@ -3279,8 +3390,8 @@ impl AddinCore {
     /// the "Show Clues" button.
     pub fn is_classifier_loaded() -> bool {
         unsafe {
-            if GLOBAL_ADDIN_PTR.is_null() { return false; }
-            let addin = &*GLOBAL_ADDIN_PTR;
+            if GLOBAL_ADDIN_PTR.load(AtomicOrd::SeqCst).is_null() { return false; }
+            let addin = &*GLOBAL_ADDIN_PTR.load(AtomicOrd::SeqCst);
             addin.classifier.is_some()
         }
     }
@@ -3296,9 +3407,10 @@ impl AddinCore {
     /// - Spam folder: hide "Spam", show "Not Spam"
     /// - Unsure folder: show both
     /// - Normal folder: show "Spam", hide "Not Spam"
+    #[must_use]
     pub fn is_in_spam_folder_only() -> bool {
         unsafe {
-            let addin = GLOBAL_ADDIN_PTR;
+            let addin = GLOBAL_ADDIN_PTR.load(AtomicOrd::SeqCst);
             if addin.is_null() { return false; }
             let addin = &*addin;
 
@@ -3329,7 +3441,7 @@ impl AddinCore {
     /// when in spam folder or unsure folder.
     pub fn is_in_spam_or_unsure_folder() -> bool {
         unsafe {
-            let addin = GLOBAL_ADDIN_PTR;
+            let addin = GLOBAL_ADDIN_PTR.load(AtomicOrd::SeqCst);
             if addin.is_null() { return false; }
             let addin = &*addin;
 
@@ -3422,7 +3534,7 @@ impl AddinCore {
             if let Some(current_name) = Self::get_current_folder_name(addin) {
                 let _ = std::fs::OpenOptions::new().create(true).append(true).open(&debug_path)
                     .and_then(|mut f| { use std::io::Write; writeln!(f,
-                        "  -> Trying name-based fallback: current folder name = \"{}\"", current_name) });
+                        "  -> Trying name-based fallback: current folder name = \"{current_name}\"") });
 
                 // Check against spam folder names
                 if config.filter.spam_folder_id.is_some() {
@@ -3430,7 +3542,7 @@ impl AddinCore {
                         if current_name.eq_ignore_ascii_case(name) {
                             let _ = std::fs::OpenOptions::new().create(true).append(true).open(&debug_path)
                                 .and_then(|mut f| { use std::io::Write; writeln!(f,
-                                    "  -> NAME MATCH: spam folder (matched \"{}\")", name) });
+                                    "  -> NAME MATCH: spam folder (matched \"{name}\")") });
                             return true;
                         }
                     }
@@ -3442,7 +3554,7 @@ impl AddinCore {
                         if current_name.eq_ignore_ascii_case(name) {
                             let _ = std::fs::OpenOptions::new().create(true).append(true).open(&debug_path)
                                 .and_then(|mut f| { use std::io::Write; writeln!(f,
-                                    "  -> NAME MATCH: unsure folder (matched \"{}\")", name) });
+                                    "  -> NAME MATCH: unsure folder (matched \"{name}\")") });
                             return true;
                         }
                     }
@@ -3482,13 +3594,13 @@ impl AddinCore {
         // Try MAPI CompareEntryIDs for the entry IDs (with timeout/health tracking)
         unsafe {
             // Check if MAPI is in cooldown due to a previous slow call
-            if MAPI_HEALTH.is_in_cooldown() {
+            if mapi_health().is_in_cooldown() {
                 let _ = std::fs::OpenOptions::new().create(true).append(true).open(&debug_path)
                     .and_then(|mut f| { use std::io::Write; writeln!(f,
                         "folder_ids_equal: MAPI in cooldown (last call took {}ms), skipping to fallback",
-                        MAPI_HEALTH.last_call_duration_ms) });
+                        mapi_health().last_call_duration_ms) });
             } else {
-                let addin = GLOBAL_ADDIN_PTR;
+                let addin = GLOBAL_ADDIN_PTR.load(AtomicOrd::SeqCst);
                 if !addin.is_null() {
                     let addin = &mut *addin;
                     if let Some(ref mut session) = addin.mapi_session {
@@ -3502,13 +3614,12 @@ impl AddinCore {
                                 let start = std::time::Instant::now();
                                 let store_result = session.open_store(&store_eid);
                                 let elapsed_ms = start.elapsed().as_millis();
-                                MAPI_HEALTH.record_call(elapsed_ms);
+                                mapi_health().record_call(elapsed_ms);
 
                                 if elapsed_ms >= MAPI_SLOW_THRESHOLD_MS {
                                     let _ = std::fs::OpenOptions::new().create(true).append(true).open(&debug_path)
                                         .and_then(|mut f| { use std::io::Write; writeln!(f,
-                                            "folder_ids_equal: MAPI open_store took {}ms (threshold={}ms), entering cooldown for {}s",
-                                            elapsed_ms, MAPI_SLOW_THRESHOLD_MS, MAPI_COOLDOWN_SECS) });
+                                            "folder_ids_equal: MAPI open_store took {elapsed_ms}ms (threshold={MAPI_SLOW_THRESHOLD_MS}ms), entering cooldown for {MAPI_COOLDOWN_SECS}s") });
                                 }
 
                                 if let Ok(store_ptr) = store_result {
@@ -3517,18 +3628,17 @@ impl AddinCore {
                                         store_ptr, &eid_a, &eid_b,
                                     );
                                     let elapsed_ms = start.elapsed().as_millis();
-                                    MAPI_HEALTH.record_call(elapsed_ms);
+                                    mapi_health().record_call(elapsed_ms);
 
                                     if elapsed_ms >= MAPI_SLOW_THRESHOLD_MS {
                                         let _ = std::fs::OpenOptions::new().create(true).append(true).open(&debug_path)
                                             .and_then(|mut f| { use std::io::Write; writeln!(f,
-                                                "folder_ids_equal: MAPI CompareEntryIDs took {}ms (threshold={}ms), entering cooldown for {}s",
-                                                elapsed_ms, MAPI_SLOW_THRESHOLD_MS, MAPI_COOLDOWN_SECS) });
+                                                "folder_ids_equal: MAPI CompareEntryIDs took {elapsed_ms}ms (threshold={MAPI_SLOW_THRESHOLD_MS}ms), entering cooldown for {MAPI_COOLDOWN_SECS}s") });
                                     }
 
                                     let _ = std::fs::OpenOptions::new().create(true).append(true).open(&debug_path)
                                         .and_then(|mut f| { use std::io::Write; writeln!(f,
-                                            "folder_ids_equal: MAPI CompareEntryIDs returned {} (took {}ms)", result, elapsed_ms) });
+                                            "folder_ids_equal: MAPI CompareEntryIDs returned {result} (took {elapsed_ms}ms)") });
                                     return result;
                                 }
                             }
@@ -3559,7 +3669,7 @@ impl AddinCore {
         let result = a.entry_id.0.eq_ignore_ascii_case(&b.entry_id.0);
         let _ = std::fs::OpenOptions::new().create(true).append(true).open(&debug_path)
             .and_then(|mut f| { use std::io::Write; writeln!(f,
-                "folder_ids_equal: hex comparison returned {}", result) });
+                "folder_ids_equal: hex comparison returned {result}") });
         result
     }
 
@@ -3602,7 +3712,7 @@ impl AddinCore {
             eid_b.len() as u32,
             eid_b.as_ptr(),
             0, // flags
-            &mut result,
+            &raw mut result,
         );
 
         let data_dir = std::env::var("LOCALAPPDATA").unwrap_or_default();
@@ -3623,16 +3733,16 @@ impl AddinCore {
 
         // Prefer POLL_APP_PTR (obtained via CoCreateInstance, more reliable)
         // Fall back to the stored application pointer from OnConnection
-        let app_ptr = if !POLL_APP_PTR.is_null() {
-            POLL_APP_PTR
-        } else {
+        let app_ptr = if POLL_APP_PTR.load(AtomicOrd::SeqCst).is_null() {
             addin.application?
+        } else {
+            POLL_APP_PTR.load(AtomicOrd::SeqCst)
         };
         if app_ptr.is_null() {
             let data_dir = std::env::var("LOCALAPPDATA").unwrap_or_default();
             let debug_path = format!("{data_dir}\\SpamBayes\\addin_debug.log");
             let _ = std::fs::OpenOptions::new().create(true).append(true).open(&debug_path)
-                .and_then(|mut f| { use std::io::Write; writeln!(f, "get_current_folder_id: app_ptr is null (POLL_APP_PTR={:?}, application={:?})", POLL_APP_PTR, addin.application) });
+                .and_then(|mut f| { use std::io::Write; writeln!(f, "get_current_folder_id: app_ptr is null (POLL_APP_PTR.load(AtomicOrd::SeqCst)={:?}, application={:?})", POLL_APP_PTR.load(AtomicOrd::SeqCst), addin.application) });
             return None;
         }
 
@@ -3692,10 +3802,10 @@ impl AddinCore {
         use crate::com_invoke::{dispatch_get, dispatch_get_string};
 
         // Prefer POLL_APP_PTR (obtained via CoCreateInstance, more reliable)
-        let app_ptr = if !POLL_APP_PTR.is_null() {
-            POLL_APP_PTR
-        } else {
+        let app_ptr = if POLL_APP_PTR.load(AtomicOrd::SeqCst).is_null() {
             addin.application?
+        } else {
+            POLL_APP_PTR.load(AtomicOrd::SeqCst)
         };
         if app_ptr.is_null() { return None; }
 
@@ -3760,7 +3870,7 @@ impl AddinCore {
         let hr = ((*vtbl).invoke)(
             selection,
             dispid,
-            &crate::com_invoke::IID_NULL,
+            &raw const crate::com_invoke::IID_NULL,
             0,
             2 | 1, // DISPATCH_PROPERTYGET | DISPATCH_METHOD
             &raw mut params,
@@ -3785,7 +3895,7 @@ impl AddinCore {
     ///
     /// Should be called when the folder changes so button visibility updates.
     pub unsafe fn invalidate_ribbon() {
-        let ribbon = GLOBAL_RIBBON_UI;
+        let ribbon = GLOBAL_RIBBON_UI.load(AtomicOrd::SeqCst);
         if ribbon.is_null() { return; }
 
         // Call IRibbonUI::Invalidate() via IDispatch::Invoke
@@ -3898,8 +4008,7 @@ impl AddinCore {
         if let Ok(env_value) = std::env::var("BAYESCUSTOMIZE") {
             if !env_value.is_empty() {
                 self.log_info(&format!(
-                    "BAYESCUSTOMIZE env var set: \"{}\", using env-based config loading",
-                    env_value
+                    "BAYESCUSTOMIZE env var set: \"{env_value}\", using env-based config loading"
                 ));
                 match ConfigChain::load_from_env(&env_value) {
                     Ok(chain) => {
@@ -3922,7 +4031,7 @@ impl AddinCore {
         // is a provider service name, not meaningful for config file naming.
         let profile_name = "default".to_string();
 
-        self.log_info(&format!("Loading config chain for profile: \"{}\"", profile_name));
+        self.log_info(&format!("Loading config chain for profile: \"{profile_name}\""));
 
         // Load via ConfigChain (layered: defaults → default.ini → profile.ini).
         match ConfigChain::load(&profile_name) {
@@ -3969,8 +4078,7 @@ impl AddinCore {
             }
             Err(e) => {
                 self.log_error(&format!(
-                    "Failed to load config chain for profile \"{}\": {e}, using defaults",
-                    profile_name
+                    "Failed to load config chain for profile \"{profile_name}\": {e}, using defaults"
                 ));
                 self.config = Some(AppConfig::default());
             }
@@ -3987,7 +4095,7 @@ impl AddinCore {
             if let Some(session) = &self.mapi_session {
                 match session.get_profile_name() {
                     Ok(name) => {
-                        self.log_info(&format!("MAPI profile name: \"{}\"", name));
+                        self.log_info(&format!("MAPI profile name: \"{name}\""));
                         return Some(name);
                     }
                     Err(e) => {
@@ -3997,53 +4105,6 @@ impl AddinCore {
             }
         }
         None
-    }
-
-    /// Load application configuration from INI files (legacy method).
-    ///
-    /// Falls back to defaults if the config file cannot be loaded.
-    /// Retained for potential use as a fallback in non-standard scenarios.
-    #[allow(dead_code)]
-    fn load_config(&self) -> AppConfig {
-        // Determine data directory (use %LOCALAPPDATA%\SpamBayes or fallback).
-        let data_dir = Self::get_data_directory();
-        let profile_name = "default";
-
-        // If the Rust-specific config already exists, load it directly.
-        if spambayes_config::rust_config_exists(&data_dir, profile_name) {
-            return match AppConfig::load(&data_dir, profile_name) {
-                Ok(config) => {
-                    self.log_info("Config loaded successfully");
-                    config
-                }
-                Err(e) => {
-                    self.log_error(&format!("Failed to load config: {e}, using defaults"));
-                    AppConfig::default()
-                }
-            };
-        }
-
-        // No Rust config exists — attempt to detect and migrate a Python SpamBayes config.
-        // Requirement 20.1: Parse and apply all sections/keys from existing Python INI.
-        // Requirement 20.4: Preserve folder ID references (hex tuples).
-        if let Some(config) = spambayes_config::try_migrate(&data_dir, profile_name) {
-            self.log_info(
-                "Migrated configuration from existing Python SpamBayes INI file",
-            );
-            return config;
-        }
-
-        // No config found at all — try normal load (returns defaults).
-        match AppConfig::load(&data_dir, profile_name) {
-            Ok(config) => {
-                self.log_info("Config loaded successfully (defaults)");
-                config
-            }
-            Err(e) => {
-                self.log_error(&format!("Failed to load config: {e}, using defaults"));
-                AppConfig::default()
-            }
-        }
     }
 
     /// Reload configuration from disk after the manager subprocess exits.
@@ -4093,6 +4154,14 @@ impl AddinCore {
         if let Some(fe) = &mut self.filter_engine {
             fe.set_config(new_config.filter.clone());
             self.log_verbose("reload_config_from_disk: FilterEngine config updated");
+        }
+
+        // Apply a changed training-protection mode to the next training call.
+        if let Some(te) = &self.training_engine {
+            te.configure_roni(
+                new_config.training.roni_mode,
+                &data_dir.join(spambayes_storage::roni_pool::POOL_FILE_NAME),
+            );
         }
 
         // Apply the new verbosity level to the logger.
@@ -4312,21 +4381,29 @@ impl AddinCore {
             None => return,
         };
 
-        // Create a message database (in-memory placeholder for now).
-        // The real message DB will be loaded from disk in production.
-        let message_db: Arc<Mutex<Box<dyn spambayes_storage::MessageDatabase>>> =
-            Arc::new(Mutex::new(Box::new(
-                spambayes_storage::MmapMessageDb::new(
-                    Self::get_data_directory().join("spambayes_msg.db"),
-                ),
+        // Message database used by the training engine.
+        // Reuse the already-loaded database on config reloads so unsaved
+        // records are not discarded.
+        let msg_db_file = if let Some(existing) = &self.message_db_file {
+            Arc::clone(existing)
+        } else {
+            let db = Arc::new(Mutex::new(spambayes_storage::MmapMessageDb::new(
+                Self::get_data_directory().join("spambayes_msg.db"),
             )));
-
+            if let Ok(mut d) = db.lock() {
+                if let Err(e) = d.load_from_file() {
+                    self.log_error(&format!("Failed to load message database: {e}"));
+                }
+            }
+            db
+        };
+        self.message_db_file = Some(Arc::clone(&msg_db_file));
+        let message_db: Arc<Mutex<Box<dyn spambayes_storage::MessageDatabase>>> =
+            Arc::new(Mutex::new(Box::new(SharedMessageDb(msg_db_file))));
         // Create filter engine.
         let mut filter = FilterEngine::new(
             config.filter.clone(),
             Arc::clone(&classifier),
-            Arc::clone(&storage),
-            Arc::clone(&message_db),
             self.statistics.clone(),
         );
         if let Some(logger) = &self.logger {
@@ -4362,6 +4439,10 @@ impl AddinCore {
                 Arc::clone(logger),
                 self.statistics.clone(),
             );
+            training_engine.configure_roni(
+                config.training.roni_mode,
+                &Self::get_data_directory().join(spambayes_storage::roni_pool::POOL_FILE_NAME),
+            );
             self.training_engine = Some(training_engine);
             self.log_verbose("setup_filter_engine: TrainingEngine created");
         }
@@ -4375,12 +4456,9 @@ impl AddinCore {
     /// a COM event sink to receive `ItemAdd` notifications. When a new message
     /// arrives, the sink scores it and performs the configured filter action.
     fn setup_folder_hooks(&mut self) {
-        let config = match &self.config {
-            Some(c) => c.clone(),
-            None => {
-                self.log_info("setup_folder_hooks: config is None, skipping");
-                return;
-            }
+        let config = if let Some(c) = &self.config { c.clone() } else {
+            self.log_info("setup_folder_hooks: config is None, skipping");
+            return;
         };
 
         if !config.filter.enabled {
@@ -4405,34 +4483,13 @@ impl AddinCore {
         };
 
         // Build a FilterEngine that shares the same classifier and storage.
-        let classifier = match &self.classifier {
-            Some(c) => Arc::clone(c),
-            None => {
-                self.log_error("setup_folder_hooks: no classifier available");
-                return;
-            }
+        let classifier = if let Some(c) = &self.classifier { Arc::clone(c) } else {
+            self.log_error("setup_folder_hooks: no classifier available");
+            return;
         };
-        let storage = match &self.storage {
-            Some(s) => Arc::clone(s),
-            None => {
-                self.log_error("setup_folder_hooks: no storage available");
-                return;
-            }
-        };
-
-        // Share the message DB path with the filter engine
-        let message_db: Arc<Mutex<Box<dyn spambayes_storage::MessageDatabase>>> =
-            Arc::new(Mutex::new(Box::new(
-                spambayes_storage::MmapMessageDb::new(
-                    Self::get_data_directory().join("spambayes_msg.db"),
-                ),
-            )));
-
         let hook_filter = FilterEngine::new(
             config.filter.clone(),
             classifier,
-            storage,
-            message_db,
             None,
         );
         let filter_engine = Arc::new(Mutex::new(hook_filter));
@@ -4459,24 +4516,21 @@ impl AddinCore {
             crate::sync_sink::reset_sync_state();
 
             let sync_hook = unsafe { crate::sync_sink::setup_sync_hook(app_ptr) };
-            match sync_hook {
-                Some(hook) => {
-                    self.sync_hook = Some(hook);
-                    self.log_info("setup_folder_hooks: SyncEnd hook established, filtering deferred until sync completes");
-                    // Fallbacks in case SyncEnd never arrives: a quiet-period
-                    // timer (restarted by any sync activity or queued item)
-                    // and a hard 60-second upper limit.
-                    unsafe {
-                        SYNC_TIMEOUT_TIMER.arm(SYNC_TIMEOUT_MS, Some(sync_timeout_timer_proc));
-                        SYNC_QUIET_TIMER.arm(SYNC_QUIET_MS, Some(sync_quiet_timer_proc));
-                    }
+            if let Some(hook) = sync_hook {
+                self.sync_hook = Some(hook);
+                self.log_info("setup_folder_hooks: SyncEnd hook established, filtering deferred until sync completes");
+                // Fallbacks in case SyncEnd never arrives: a quiet-period
+                // timer (restarted by any sync activity or queued item)
+                // and a hard 60-second upper limit.
+                unsafe {
+                    SYNC_TIMEOUT_TIMER.arm(SYNC_TIMEOUT_MS, Some(sync_timeout_timer_proc));
+                    SYNC_QUIET_TIMER.arm(SYNC_QUIET_MS, Some(sync_quiet_timer_proc));
                 }
-                None => {
-                    // SyncObject not available — no send/receive groups or unsupported.
-                    // Fall back: mark sync complete immediately (no suppression).
-                    crate::sync_sink::force_sync_complete();
-                    self.log_info("setup_folder_hooks: SyncObject unavailable, proceeding without sync wait");
-                }
+            } else {
+                // SyncObject not available — no send/receive groups or unsupported.
+                // Fall back: mark sync complete immediately (no suppression).
+                crate::sync_sink::force_sync_complete();
+                self.log_info("setup_folder_hooks: SyncObject unavailable, proceeding without sync wait");
             }
         }
 
@@ -4493,21 +4547,39 @@ impl AddinCore {
         self.folder_hooks = hooks;
 
         self.log_info(&format!(
-            "setup_folder_hooks: {} folder hook(s) active", hook_count
+            "setup_folder_hooks: {hook_count} folder hook(s) active"
         ));
 
         // Scan existing items in the watched folders to catch messages
         // that arrived before the add-in started.
-        // If sync wait is active, scan_existing_items will queue messages
-        // via handle_item_add's sync gate — they'll be processed when
-        // SyncEnd fires (or the timeout expires).
+        // Nothing is filtered until send/receive has finished. If a sync is
+        // pending, defer the scan entirely (no enumeration, no queueing);
+        // it runs from run_deferred_startup_scan() once sync completes.
         if hook_count > 0 {
-            if let Some(state) = &self.folder_hook_state {
-                unsafe {
-                    crate::folder_sink::scan_existing_items(
-                        &self.folder_hooks,
-                        state,
-                    );
+            if crate::sync_sink::is_sync_complete() {
+                self.run_startup_scan();
+            } else {
+                STARTUP_SCAN_PENDING.store(true, AtomicOrd::SeqCst);
+                self.log_info("setup_folder_hooks: startup scan deferred until sync completes");
+            }
+        }
+    }
+
+    /// Scan existing items in the watched folders (sync must be complete).
+    fn run_startup_scan(&self) {
+        if let Some(state) = &self.folder_hook_state {
+            unsafe {
+                crate::folder_sink::scan_existing_items(&self.folder_hooks, state);
+            }
+        }
+    }
+
+    /// Write the per-message metadata database to disk.
+    fn save_message_db(&self) {
+        if let Some(db) = &self.message_db_file {
+            if let Ok(d) = db.lock() {
+                if let Err(e) = d.save_to_file() {
+                    self.log_error(&format!("Failed to save message database: {e}"));
                 }
             }
         }
@@ -4520,6 +4592,7 @@ impl AddinCore {
     ///
     /// **Validates: Requirement 1.4**
     fn save_dirty_data(&self) {
+        self.save_message_db();
         if let Some(storage) = &self.storage {
             if let Some(classifier) = &self.classifier {
                 // Lock classifier to read current state.
@@ -4667,6 +4740,10 @@ impl AddinCore {
             message_db,
             Arc::clone(&logger),
             self.statistics.clone(),
+        )
+        .with_roni_mode(
+            self.config.as_ref().map_or(spambayes_config::RoniMode::Disabled, |c| c.training.roni_mode),
+            data_dir.join(spambayes_storage::roni_pool::POOL_FILE_NAME),
         );
         crate::training_ipc::start_job(data_dir, req, bridge, logger);
     }

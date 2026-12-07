@@ -53,6 +53,7 @@ impl TooltipManager {
     ///
     /// A new `TooltipManager` wrapping the created tooltip control.
     /// If creation fails, the `hwnd_tooltip` will be invalid (null).
+    #[must_use]
     pub fn new(dialog_hwnd: HWND, instance: windows::Win32::Foundation::HINSTANCE) -> Self {
         let hwnd_tooltip = unsafe {
             CreateWindowExW(
@@ -136,7 +137,7 @@ impl TooltipManager {
                 uFlags: TTF_IDISHWND | TTF_SUBCLASS,
                 hwnd: dialog_hwnd,
                 uId: child_hwnd.0 as usize,
-                lpszText: windows::core::PWSTR(wide_text.as_ptr() as *mut u16),
+                lpszText: windows::core::PWSTR(wide_text.as_ptr().cast_mut()),
                 ..Default::default()
             };
 
@@ -145,7 +146,7 @@ impl TooltipManager {
                     self.hwnd_tooltip,
                     TTM_ADDTOOLW,
                     WPARAM(0),
-                    LPARAM(&mut tool_info as *mut TTTOOLINFOW as isize),
+                    LPARAM(&raw mut tool_info as isize),
                 );
             }
         }

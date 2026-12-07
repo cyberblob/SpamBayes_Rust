@@ -34,6 +34,7 @@ pub mod dumbdbm;
 pub mod message_db;
 pub mod migration;
 pub mod pickle;
+pub mod roni_pool;
 pub mod safe_write;
 pub mod traits;
 

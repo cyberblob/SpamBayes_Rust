@@ -124,8 +124,6 @@ const COL_ENTRY_ID: u32 = 2;
 struct FolderBrowserInner {
     dialog: gtk4::Window,
     tree_view: gtk4::TreeView,
-    #[allow(dead_code)]
-    tree_store: gtk4::TreeStore,
     selection_mode: SelectionMode,
     /// Dialog result: Some(selections) on OK, None on Cancel.
     result: RefCell<Option<Option<Vec<(FolderId, String)>>>>,
@@ -282,7 +280,6 @@ impl FolderBrowserDialog {
         let inner = Rc::new(FolderBrowserInner {
             dialog,
             tree_view,
-            tree_store,
             selection_mode: mode,
             result: RefCell::new(None),
         });
@@ -408,9 +405,7 @@ impl FolderBrowserDialog {
     ) -> Option<String> {
         for node in nodes {
             // Check if this node matches
-            if node.store_id.eq_ignore_ascii_case(&target.store_id.0)
-                && node.entry_id.eq_ignore_ascii_case(&target.entry_id.0)
-            {
+            if Self::folder_entry_ids_match(&node.store_id, &node.entry_id, target) {
                 if store_name.is_empty() {
                     return Some(node.name.clone());
                 } else {
@@ -433,6 +428,49 @@ impl FolderBrowserDialog {
             }
         }
         None
+    }
+
+    /// Compare a tree node's (store_id, entry_id) against a configured
+    /// `FolderId`, tolerating Outlook's short-term vs. long-term entry ID
+    /// formats.
+    ///
+    /// Outlook/Exchange can return a folder's `PR_ENTRYID` in a different
+    /// byte format across sessions (short-term vs. long-term). A strict
+    /// case-insensitive string comparison then fails even though it is the
+    /// same folder, which previously caused the Manager to display
+    /// "(unknown folder)" for folders that were still correctly configured
+    /// and still being filtered. This mirrors the fallback strategy used by
+    /// `AddinCore::folder_ids_equal` for the live filtering engine (minus the
+    /// MAPI `CompareEntryIDs` call, which needs a live COM/MAPI session that
+    /// this display-only helper does not have).
+    ///
+    /// Comparison strategy (in order):
+    /// 1. Case-insensitive exact hex comparison.
+    /// 2. Prefix matching — handles format changes where the long-term ID
+    ///    contains the short-term ID (or vice versa) as a prefix.
+    fn folder_entry_ids_match(node_store_id: &str, node_entry_id: &str, target: &FolderId) -> bool {
+        if !node_store_id.eq_ignore_ascii_case(&target.store_id.0) {
+            return false;
+        }
+
+        // Exact match (case-insensitive).
+        if node_entry_id.eq_ignore_ascii_case(&target.entry_id.0) {
+            return true;
+        }
+
+        // Prefix match — minimum length of 8 hex chars (4 bytes) avoids false
+        // positives on trivially short strings.
+        let a_upper = node_entry_id.to_ascii_uppercase();
+        let b_upper = target.entry_id.0.to_ascii_uppercase();
+        let min_prefix_len = 8;
+        if a_upper.len() >= min_prefix_len
+            && b_upper.len() >= min_prefix_len
+            && (a_upper.starts_with(&b_upper) || b_upper.starts_with(&a_upper))
+        {
+            return true;
+        }
+
+        false
     }
 
     // ─── Internal Helpers ────────────────────────────────────────────────
@@ -461,7 +499,6 @@ impl FolderBrowserDialog {
         let inner = Rc::new(FolderBrowserInner {
             dialog,
             tree_view,
-            tree_store,
             selection_mode: mode,
             result: RefCell::new(Some(None)), // Pre-set to None (error state)
         });
@@ -620,5 +657,160 @@ impl FolderBrowserDialog {
             // No parent found (top-level node itself) — just use the name
             leaf_name.to_string()
         }
+    }
+}
+
+// ─── Tests ───────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A `FolderProvider` that returns a fixed, pre-built tree (no MAPI).
+    struct StaticFolderProvider(Vec<FolderNode>);
+
+    impl FolderProvider for StaticFolderProvider {
+        fn load_folder_tree(&self) -> Result<Vec<FolderNode>, String> {
+            Ok(self.0.clone())
+        }
+    }
+
+    fn leaf(name: &str, store_id: &str, entry_id: &str) -> FolderNode {
+        FolderNode {
+            name: name.to_string(),
+            store_id: store_id.to_string(),
+            entry_id: entry_id.to_string(),
+            children: Vec::new(),
+        }
+    }
+
+    fn folder_id(store_id: &str, entry_id: &str) -> FolderId {
+        FolderId::new(StoreId::new(store_id), EntryId::new(entry_id))
+    }
+
+    #[test]
+    fn resolve_folder_names_exact_match() {
+        let tree = vec![FolderNode {
+            name: "Mailbox".to_string(),
+            store_id: "AABB1122".to_string(),
+            entry_id: "ROOT0000".to_string(),
+            children: vec![leaf("Junk Email", "AABB1122", "CCDD3344")],
+        }];
+        let provider = StaticFolderProvider(tree);
+        let target = folder_id("AABB1122", "CCDD3344");
+
+        let names = FolderBrowserDialog::resolve_folder_names(&provider, &[target]);
+
+        assert_eq!(names, vec!["Mailbox/Junk Email".to_string()]);
+    }
+
+    #[test]
+    fn resolve_folder_names_tolerates_short_term_vs_long_term_entry_id() {
+        // Config stores a short-term entry ID (flags byte 0xEF), but the
+        // freshly-read MAPI tree now reports the long-term form that merely
+        // contains the short-term bytes as a prefix. This must still resolve
+        // to the folder name instead of "(unknown folder)".
+        let short_term = "00000000A57E8E40B99C4F8BB6E30000";
+        let long_term = "00000000A57E8E40B99C4F8BB6E300003000000000000000000000000000000";
+
+        let tree = vec![FolderNode {
+            name: "Mailbox".to_string(),
+            store_id: "AABB1122".to_string(),
+            entry_id: "ROOT0000".to_string(),
+            children: vec![leaf("Junk Email", "AABB1122", long_term)],
+        }];
+        let provider = StaticFolderProvider(tree);
+        let target = folder_id("AABB1122", short_term);
+
+        let names = FolderBrowserDialog::resolve_folder_names(&provider, &[target]);
+
+        assert_eq!(names, vec!["Mailbox/Junk Email".to_string()]);
+    }
+
+    #[test]
+    fn resolve_folder_names_tolerates_reversed_short_long_order() {
+        let short_term = "00000000A57E8E40B99C4F8BB6E30000";
+        let long_term = "00000000A57E8E40B99C4F8BB6E300003000000000000000000000000000000";
+
+        let tree = vec![FolderNode {
+            name: "Mailbox".to_string(),
+            store_id: "AABB1122".to_string(),
+            entry_id: "ROOT0000".to_string(),
+            children: vec![leaf("Junk Email", "AABB1122", short_term)],
+        }];
+        let provider = StaticFolderProvider(tree);
+        let target = folder_id("AABB1122", long_term);
+
+        let names = FolderBrowserDialog::resolve_folder_names(&provider, &[target]);
+
+        assert_eq!(names, vec!["Mailbox/Junk Email".to_string()]);
+    }
+
+    #[test]
+    fn resolve_folder_names_is_case_insensitive() {
+        let tree = vec![FolderNode {
+            name: "Mailbox".to_string(),
+            store_id: "aabb1122".to_string(),
+            entry_id: "ROOT0000".to_string(),
+            children: vec![leaf("Junk Email", "aabb1122", "ccdd3344")],
+        }];
+        let provider = StaticFolderProvider(tree);
+        let target = folder_id("AABB1122", "CCDD3344");
+
+        let names = FolderBrowserDialog::resolve_folder_names(&provider, &[target]);
+
+        assert_eq!(names, vec!["Mailbox/Junk Email".to_string()]);
+    }
+
+    #[test]
+    fn resolve_folder_names_reports_unknown_for_different_store() {
+        let tree = vec![FolderNode {
+            name: "Mailbox".to_string(),
+            store_id: "AABB1122".to_string(),
+            entry_id: "ROOT0000".to_string(),
+            children: vec![leaf("Junk Email", "AABB1122", "CCDD3344")],
+        }];
+        let provider = StaticFolderProvider(tree);
+        // Same entry ID, but a different store: must not match.
+        let target = folder_id("FFEE9988", "CCDD3344");
+
+        let names = FolderBrowserDialog::resolve_folder_names(&provider, &[target]);
+
+        assert_eq!(names, vec!["(unknown folder)".to_string()]);
+    }
+
+    #[test]
+    fn resolve_folder_names_reports_unknown_for_unrelated_entry_id() {
+        let tree = vec![FolderNode {
+            name: "Mailbox".to_string(),
+            store_id: "AABB1122".to_string(),
+            entry_id: "ROOT0000".to_string(),
+            children: vec![leaf("Junk Email", "AABB1122", "CCDD3344")],
+        }];
+        let provider = StaticFolderProvider(tree);
+        let target = folder_id("AABB1122", "99998888");
+
+        let names = FolderBrowserDialog::resolve_folder_names(&provider, &[target]);
+
+        assert_eq!(names, vec!["(unknown folder)".to_string()]);
+    }
+
+    #[test]
+    fn resolve_folder_names_rejects_trivially_short_prefix_false_positive() {
+        // Both entry IDs are shorter than the 8-hex-char minimum prefix
+        // length, so they must not be treated as a prefix match even though
+        // one starts with the other.
+        let tree = vec![FolderNode {
+            name: "Mailbox".to_string(),
+            store_id: "AABB1122".to_string(),
+            entry_id: "ROOT0000".to_string(),
+            children: vec![leaf("Junk Email", "AABB1122", "0000")],
+        }];
+        let provider = StaticFolderProvider(tree);
+        let target = folder_id("AABB1122", "00001111");
+
+        let names = FolderBrowserDialog::resolve_folder_names(&provider, &[target]);
+
+        assert_eq!(names, vec!["(unknown folder)".to_string()]);
     }
 }

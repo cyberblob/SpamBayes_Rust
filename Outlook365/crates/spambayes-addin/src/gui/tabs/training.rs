@@ -20,7 +20,7 @@ use std::rc::Rc;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
-use spambayes_config::{AppConfig, FolderId, MessageReadState};
+use spambayes_config::{AppConfig, FolderId, MessageReadState, RoniMode};
 
 use crate::gui::folder_browser::{FolderBrowserDialog, FolderProvider, SelectionMode};
 use crate::gui::message_boxes;
@@ -40,6 +40,10 @@ pub struct TrainingResult {
     pub new_entries: u32,
     /// Number of messages that failed to process.
     pub errors: u32,
+    /// Number of spam messages rejected by the training-poisoning defense.
+    pub rejected_roni: u32,
+    /// Number of messages skipped because the add-in filtered them as spam.
+    pub skipped_self_filtered: u32,
 }
 
 /// Trait for providing training capabilities to the GUI.
@@ -157,6 +161,32 @@ pub struct TrainingTab {
     pub train_manual_spam_check: CheckButton,
     /// "Clicking 'Spam' should" combo box.
     pub spam_action_combo: ComboBoxText,
+
+    // ─── Training protection (Req 10) ────────────────────────────────────
+    /// "Training protection (RONI)" combo box (Disabled / Lenient / Strict).
+    pub roni_combo: ComboBoxText,
+}
+
+/// Map a [`RoniMode`] to its combo box index (Disabled, Lenient, Strict).
+#[must_use]
+pub fn roni_mode_to_index(mode: RoniMode) -> u32 {
+    match mode {
+        RoniMode::Disabled => 0,
+        RoniMode::Lenient => 1,
+        RoniMode::Strict => 2,
+    }
+}
+
+/// Map a combo box index to a [`RoniMode`]. No selection or an unknown
+/// index yields the default mode.
+#[must_use]
+pub fn roni_mode_from_index(index: Option<u32>) -> RoniMode {
+    match index {
+        Some(0) => RoniMode::Disabled,
+        Some(1) => RoniMode::Lenient,
+        Some(2) => RoniMode::Strict,
+        _ => RoniMode::default(),
+    }
 }
 
 impl TrainingTab {
@@ -347,6 +377,37 @@ impl TrainingTab {
 
         incr_frame.set_child(Some(&incr_box));
         content_box.append(&incr_frame);
+
+        // ─── 6. Training protection (RONI) section (Req 10) ─────────────
+        let roni_frame = Frame::new(Some("Training protection"));
+        let roni_row = GtkBox::new(Orientation::Horizontal, 8);
+        roni_row.set_margin_top(8);
+        roni_row.set_margin_bottom(8);
+        roni_row.set_margin_start(12);
+        roni_row.set_margin_end(12);
+        roni_row.set_valign(Align::Center);
+
+        let roni_label = Label::new(Some("Training protection (RONI)"));
+        roni_label.set_halign(Align::Start);
+
+        let roni_combo = ComboBoxText::new();
+        roni_combo.append_text("Disabled");
+        roni_combo.append_text("Lenient");
+        roni_combo.append_text("Strict");
+        roni_combo.set_active(Some(roni_mode_to_index(config.training.roni_mode)));
+        roni_combo.set_tooltip_text(Some(
+            "Protects against training-poisoning attacks.\n\
+             Disabled: no checks; original learning behavior.\n\
+             Lenient: rejects clearly abnormal spam before learning it.\n\
+             Strict: tighter limits, and skips automatic training on messages \
+             SpamBayes itself filtered as spam.",
+        ));
+        roni_label.set_tooltip_text(roni_combo.tooltip_text().as_deref());
+
+        roni_row.append(&roni_label);
+        roni_row.append(&roni_combo);
+        roni_frame.set_child(Some(&roni_row));
+        content_box.append(&roni_frame);
 
         // ─── Wrap in ScrolledWindow (Req 3.6) ───────────────────────────
         let container = ScrolledWindow::new();
@@ -566,7 +627,7 @@ impl TrainingTab {
                                     ));
                                 }
                                 Ok(TrainingMessage::Complete(result)) => {
-                                    let msg = format!(
+                                    let mut msg = format!(
                                         "Training complete!\n\n\
                                          Messages processed: {}\n\
                                          New entries trained: {}\n\
@@ -575,6 +636,18 @@ impl TrainingTab {
                                         result.new_entries,
                                         result.errors
                                     );
+                                    if result.rejected_roni > 0 {
+                                        msg.push_str(&format!(
+                                            "\nRejected by training protection: {}",
+                                            result.rejected_roni
+                                        ));
+                                    }
+                                    if result.skipped_self_filtered > 0 {
+                                        msg.push_str(&format!(
+                                            "\nSkipped (filtered by SpamBayes): {}",
+                                            result.skipped_self_filtered
+                                        ));
+                                    }
                                     message_boxes::report_information(
                                         None,
                                         "SpamBayes",
@@ -632,6 +705,7 @@ impl TrainingTab {
             not_spam_action_combo,
             train_manual_spam_check,
             spam_action_combo,
+            roni_combo,
         }
     }
 
@@ -659,6 +733,72 @@ impl TrainingTab {
         if !spam_ids.is_empty() {
             let names = FolderBrowserDialog::resolve_folder_names(provider, &spam_ids);
             self.spam_folder_entry.set_text(&names.join("; "));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ALL_MODES: [RoniMode; 3] = [RoniMode::Disabled, RoniMode::Lenient, RoniMode::Strict];
+
+    /// Combo order matches the entries appended in `TrainingTab::new`.
+    #[test]
+    fn roni_index_mapping_round_trips_for_each_mode() {
+        for (expected_index, mode) in ALL_MODES.into_iter().enumerate() {
+            let index = roni_mode_to_index(mode);
+            assert_eq!(index as usize, expected_index);
+            assert_eq!(roni_mode_from_index(Some(index)), mode);
+        }
+    }
+
+    #[test]
+    fn roni_index_without_valid_selection_yields_default() {
+        assert_eq!(roni_mode_from_index(None), RoniMode::default());
+        assert_eq!(roni_mode_from_index(Some(3)), RoniMode::default());
+        assert_eq!(roni_mode_from_index(Some(u32::MAX)), RoniMode::default());
+    }
+
+    /// Req 10.2: the combo opens on the saved mode. Req 10.3: saving writes
+    /// the selected mode through the same `AppConfig::save` path that
+    /// `ManagerWindow::apply_changes` uses.
+    #[test]
+    fn roni_mode_config_save_and_load_round_trip() {
+        for mode in ALL_MODES {
+            let dir = tempfile::tempdir().unwrap();
+
+            // Save: combo index -> config, as in apply_changes.
+            let mut config = AppConfig::default();
+            config.training.roni_mode = roni_mode_from_index(Some(roni_mode_to_index(mode)));
+            config.save(dir.path(), "default").unwrap();
+
+            // Open: config -> combo index, as in TrainingTab::new.
+            let loaded = AppConfig::load(dir.path(), "default").unwrap();
+            assert_eq!(loaded.training.roni_mode, mode);
+            assert_eq!(roni_mode_to_index(loaded.training.roni_mode), roni_mode_to_index(mode));
+        }
+    }
+
+    #[test]
+    fn roni_mode_non_default_is_written_to_training_section() {
+        for (mode, text) in [(RoniMode::Disabled, "disabled"), (RoniMode::Strict, "strict")] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut config = AppConfig::default();
+            config.training.roni_mode = mode;
+            config.save(dir.path(), "default").unwrap();
+
+            let ini = std::fs::read_to_string(dir.path().join("default.ini")).unwrap();
+            let training = ini.split("[Training]").nth(1).expect("[Training] section");
+            let section = training.split("\n[").next().unwrap();
+            assert!(
+                section.lines().any(|l| {
+                    let mut parts = l.splitn(2, '=');
+                    parts.next().map(str::trim) == Some("roni_mode")
+                        && parts.next().map(|v| v.trim().eq_ignore_ascii_case(text)) == Some(true)
+                }),
+                "roni_mode = {text} missing from:\n{section}"
+            );
         }
     }
 }

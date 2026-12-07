@@ -345,7 +345,7 @@ pub unsafe extern "system" fn DllGetClassObject(
     *ppv = factory_ptr;
 
     let _ = std::fs::OpenOptions::new().append(true).open(&debug_path)
-        .and_then(|mut f| { use std::io::Write; writeln!(f, "DllGetClassObject: SUCCESS, factory={:?}", factory_ptr) });
+        .and_then(|mut f| { use std::io::Write; writeln!(f, "DllGetClassObject: SUCCESS, factory={factory_ptr:?}") });
 
     S_OK
 }

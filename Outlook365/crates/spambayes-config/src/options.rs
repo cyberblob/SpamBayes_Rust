@@ -159,7 +159,7 @@ pub struct FilterConfig {
     /// Whether to mark ham messages as read when filtered.
     pub ham_mark_as_read: bool,
     /// Whether to save spam score info in each filtered message.
-    /// Default: `true`.
+    /// Default: `false`.
     pub save_spam_info: bool,
     /// Folders to watch for new incoming messages.
     pub watch_folder_ids: Vec<FolderId>,
@@ -207,6 +207,9 @@ pub struct FilterConfig {
     /// Falls back to quiescence-based detection if `SyncEnd` never fires.
     /// Default: `true`.
     pub timer_wait_for_sync: bool,
+    /// Maximum number of newest existing items the startup scan checks in
+    /// each watched folder. `0` means no limit. Default: `0`.
+    pub startup_scan_max_items: u32,
 }
 
 impl Default for FilterConfig {
@@ -235,6 +238,7 @@ impl Default for FilterConfig {
             use_cached_scores: false,
             clear_exchange_scl: false,
             timer_wait_for_sync: true,
+            startup_scan_max_items: 0,
         }
     }
 }
@@ -315,6 +319,41 @@ impl Default for FilterNowConfig {
 
 // ─── TrainingConfig ──────────────────────────────────────────────────────────
 
+/// Training-poisoning defense level.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RoniMode {
+    /// No defenses; original learning path.
+    Disabled,
+    /// Token guards and impact check with lenient thresholds.
+    #[default]
+    Lenient,
+    /// Stricter thresholds, plus blocking training on self-filtered spam.
+    Strict,
+}
+
+impl RoniMode {
+    /// Config-file spelling of this mode.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Disabled => "disabled",
+            Self::Lenient => "lenient",
+            Self::Strict => "strict",
+        }
+    }
+
+    /// Parse case-insensitively, ignoring surrounding whitespace.
+    #[must_use]
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "disabled" => Some(Self::Disabled),
+            "lenient" => Some(Self::Lenient),
+            "strict" => Some(Self::Strict),
+            _ => None,
+        }
+    }
+}
+
 /// Configuration for training operations.
 #[derive(Clone, Debug)]
 pub struct TrainingConfig {
@@ -338,6 +377,9 @@ pub struct TrainingConfig {
     /// Whether to rebuild the entire database during training.
     /// Default: `true`.
     pub rebuild: bool,
+    /// Training-poisoning defense level (`[Training] roni_mode`).
+    /// Default: `Lenient`.
+    pub roni_mode: RoniMode,
 }
 
 impl Default for TrainingConfig {
@@ -351,6 +393,7 @@ impl Default for TrainingConfig {
             train_manual_spam: true,
             rescore: true,
             rebuild: true,
+            roni_mode: RoniMode::default(),
         }
     }
 }
@@ -931,6 +974,12 @@ impl AppConfig {
                 None => eprintln!("Warning: invalid value for [Filter] timer_wait_for_sync: {v:?}, using default"),
             }
         }
+        if let Some(v) = get("Filter", "startup_scan_max_items") {
+            match v.trim().parse::<u32>() {
+                Ok(n) => filter.startup_scan_max_items = n,
+                Err(_) => eprintln!("Warning: invalid value for [Filter] startup_scan_max_items: {v:?}, using default"),
+            }
+        }
     }
 
     fn load_filter_now_section(
@@ -998,6 +1047,12 @@ impl AppConfig {
             match parse_bool(&v) {
                 Some(b) => training.train_manual_spam = b,
                 None => eprintln!("Warning: invalid value for [Training] train_manual_spam: {v:?}, using default"),
+            }
+        }
+        if let Some(v) = get("Training", "roni_mode") {
+            match RoniMode::parse(&v) {
+                Some(m) => training.roni_mode = m,
+                None => eprintln!("Warning: invalid value for [Training] roni_mode: {v:?}, using default"),
             }
         }
         if let Some(v) = get("Training", "rescore") {
@@ -1259,6 +1314,9 @@ impl AppConfig {
         if self.filter.timer_wait_for_sync != defaults.filter.timer_wait_for_sync {
             filter.insert("timer_wait_for_sync".to_string(), format_bool(self.filter.timer_wait_for_sync).to_string());
         }
+        if self.filter.startup_scan_max_items != defaults.filter.startup_scan_max_items {
+            filter.insert("startup_scan_max_items".to_string(), self.filter.startup_scan_max_items.to_string());
+        }
         if !filter.is_empty() {
             data.insert("Filter".to_string(), filter);
         }
@@ -1303,6 +1361,9 @@ impl AppConfig {
         }
         if self.training.train_manual_spam != defaults.training.train_manual_spam {
             training.insert("train_manual_spam".to_string(), format_bool(self.training.train_manual_spam).to_string());
+        }
+        if self.training.roni_mode != defaults.training.roni_mode {
+            training.insert("roni_mode".to_string(), self.training.roni_mode.as_str().to_string());
         }
         if self.training.rescore != defaults.training.rescore {
             training.insert("rescore".to_string(), format_bool(self.training.rescore).to_string());
@@ -1501,6 +1562,7 @@ impl AppConfig {
         filter.insert("use_cached_scores".to_string(), format_bool(self.filter.use_cached_scores).to_string());
         filter.insert("clear_exchange_scl".to_string(), format_bool(self.filter.clear_exchange_scl).to_string());
         filter.insert("timer_wait_for_sync".to_string(), format_bool(self.filter.timer_wait_for_sync).to_string());
+        filter.insert("startup_scan_max_items".to_string(), self.filter.startup_scan_max_items.to_string());
         data.insert("Filter".to_string(), filter);
 
         // ── Filter_Now section ──
@@ -1522,6 +1584,7 @@ impl AppConfig {
         training.insert("train_manual_spam".to_string(), format_bool(self.training.train_manual_spam).to_string());
         training.insert("rescore".to_string(), format_bool(self.training.rescore).to_string());
         training.insert("rebuild".to_string(), format_bool(self.training.rebuild).to_string());
+        training.insert("roni_mode".to_string(), self.training.roni_mode.as_str().to_string());
         data.insert("Training".to_string(), training);
 
         // ── Notification section ──
@@ -1578,7 +1641,7 @@ mod tests {
         assert_eq!(config.filter.spam_action, FilterAction::Move);
         assert_eq!(config.filter.unsure_action, FilterAction::Move);
         assert_eq!(config.filter.ham_action, FilterAction::Untouched);
-        assert!(config.filter.save_spam_info);
+        assert!(!config.filter.save_spam_info);
         assert!(config.filter.timer_enabled);
         assert_eq!(config.filter.timer_start_delay, 10.0);
         assert_eq!(config.filter.timer_interval, 4.0);
@@ -1922,5 +1985,73 @@ spam_auto_cleanup_days = 7
         let config = AppConfig::from_ini_data(&data);
         assert!(config.filter.spam_auto_cleanup_enabled);
         assert_eq!(config.filter.spam_auto_cleanup_days, 21);
+    }
+
+    // ─── RoniMode ([Training] roni_mode) ────────────────────────────────
+
+    fn roni_data(value: &str) -> IniData {
+        let mut data = IniData::new();
+        let mut training = SectionData::new();
+        training.insert("roni_mode".to_string(), value.to_string());
+        data.insert("Training".to_string(), training);
+        data
+    }
+
+    #[test]
+    fn test_roni_mode_default_is_lenient() {
+        assert_eq!(RoniMode::default(), RoniMode::Lenient);
+        assert_eq!(TrainingConfig::default().roni_mode, RoniMode::Lenient);
+        assert_eq!(AppConfig::default().training.roni_mode, RoniMode::Lenient);
+        // Missing key keeps the default.
+        let config = AppConfig::from_ini_data(&IniData::new());
+        assert_eq!(config.training.roni_mode, RoniMode::Lenient);
+    }
+
+    #[test]
+    fn test_roni_mode_parse_roundtrip_all_values() {
+        for mode in [RoniMode::Disabled, RoniMode::Lenient, RoniMode::Strict] {
+            assert_eq!(RoniMode::parse(mode.as_str()), Some(mode));
+            let config = AppConfig::from_ini_data(&roni_data(mode.as_str()));
+            assert_eq!(config.training.roni_mode, mode);
+        }
+    }
+
+    #[test]
+    fn test_roni_mode_parse_case_and_whitespace() {
+        assert_eq!(RoniMode::parse("DISABLED"), Some(RoniMode::Disabled));
+        assert_eq!(RoniMode::parse("  Strict  "), Some(RoniMode::Strict));
+        assert_eq!(RoniMode::parse("\tLeNiEnT\t"), Some(RoniMode::Lenient));
+        let config = AppConfig::from_ini_data(&roni_data("  STRICT "));
+        assert_eq!(config.training.roni_mode, RoniMode::Strict);
+        let config = AppConfig::from_ini_data(&roni_data("Disabled"));
+        assert_eq!(config.training.roni_mode, RoniMode::Disabled);
+    }
+
+    #[test]
+    fn test_roni_mode_invalid_falls_back_to_default() {
+        assert_eq!(RoniMode::parse("bogus"), None);
+        assert_eq!(RoniMode::parse(""), None);
+        for bad in ["bogus", "", "   ", "1", "len ient"] {
+            let config = AppConfig::from_ini_data(&roni_data(bad));
+            assert_eq!(config.training.roni_mode, RoniMode::Lenient, "value {bad:?}");
+        }
+    }
+
+    #[test]
+    fn test_roni_mode_sparse_save() {
+        // Default value is omitted.
+        let config = AppConfig::default();
+        let data = config.to_sparse_ini_data();
+        assert!(data.get("Training").is_none_or(|t| !t.contains_key("roni_mode")));
+        assert!(!config.to_sparse_ini().contains("roni_mode"));
+
+        // Non-default values are written and reload identically.
+        for (mode, text) in [(RoniMode::Disabled, "disabled"), (RoniMode::Strict, "strict")] {
+            let mut config = AppConfig::default();
+            config.training.roni_mode = mode;
+            let data = config.to_sparse_ini_data();
+            assert_eq!(data["Training"]["roni_mode"], text);
+            assert_eq!(AppConfig::from_ini_data(&data).training.roni_mode, mode);
+        }
     }
 }

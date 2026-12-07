@@ -214,7 +214,7 @@ unsafe extern "system" fn sync_sink_release(this: *mut c_void) -> u32 {
     let prev = sink.ref_count.fetch_sub(1, Ordering::SeqCst);
     let new_count = prev - 1;
     if new_count == 0 {
-        let _ = Box::from_raw(this as *mut SyncSink);
+        let _ = Box::from_raw(this.cast::<SyncSink>());
     }
     new_count
 }
@@ -504,30 +504,27 @@ unsafe fn setup_sync_hook_with_app(app_ptr: *mut c_void, release_app: bool) -> O
 
     // Now advise our SyncSink on this SyncObject's SyncObjectEvents
     let result = advise_sync_event(sync_obj);
-    match result {
-        Some((cp_ptr, cookie)) => {
-            log_sync(&log_path, "setup_sync_hook: SyncEnd hook established successfully");
-            // Exchange cached-mode background sync raises no SyncObject
-            // events, so start a Send/Receive on this group. Its SyncEnd
-            // tells us the startup sync has finished.
-            match dispatch_invoke_method(sync_obj, "Start", &[]) {
-                Ok(_) => log_sync(&log_path, "setup_sync_hook: SyncObject.Start() called, waiting for SyncEnd"),
-                Err(hr) => log_sync(&log_path, &format!(
-                    "setup_sync_hook: SyncObject.Start() failed (HRESULT={:#X}), relying on quiet-period/timeout fallback",
-                    hr.0 as u32
-                )),
-            }
-            Some(SyncHook {
-                sync_object_ptr: sync_obj,
-                connection_point: cp_ptr,
-                cookie,
-            })
+    if let Some((cp_ptr, cookie)) = result {
+        log_sync(&log_path, "setup_sync_hook: SyncEnd hook established successfully");
+        // Exchange cached-mode background sync raises no SyncObject
+        // events, so start a Send/Receive on this group. Its SyncEnd
+        // tells us the startup sync has finished.
+        match dispatch_invoke_method(sync_obj, "Start", &[]) {
+            Ok(_) => log_sync(&log_path, "setup_sync_hook: SyncObject.Start() called, waiting for SyncEnd"),
+            Err(hr) => log_sync(&log_path, &format!(
+                "setup_sync_hook: SyncObject.Start() failed (HRESULT={:#X}), relying on quiet-period/timeout fallback",
+                hr.0 as u32
+            )),
         }
-        None => {
-            log_sync(&log_path, "setup_sync_hook: advise failed on SyncObject");
-            release_dispatch(sync_obj);
-            None
-        }
+        Some(SyncHook {
+            sync_object_ptr: sync_obj,
+            connection_point: cp_ptr,
+            cookie,
+        })
+    } else {
+        log_sync(&log_path, "setup_sync_hook: advise failed on SyncObject");
+        release_dispatch(sync_obj);
+        None
     }
 }
 
@@ -569,7 +566,7 @@ unsafe fn advise_sync_event(
         vtbl: &raw const SYNC_SINK_VTBL,
         ref_count: AtomicU32::new(1),
     });
-    let sink_ptr = Box::into_raw(sink) as *mut c_void;
+    let sink_ptr = Box::into_raw(sink).cast::<c_void>();
 
     // Advise
     let cp_vtbl = *(cp_ptr as *const *const IConnectionPointVtbl);
@@ -613,10 +610,10 @@ unsafe fn get_outlook_application() -> *mut c_void {
 
     let mut app_ptr: *mut c_void = ptr::null_mut();
     let hr = CoCreateInstance(
-        &outlook_clsid,
+        &raw const outlook_clsid,
         ptr::null_mut(),
         4, // CLSCTX_LOCAL_SERVER
-        &iid_dispatch,
+        &raw const iid_dispatch,
         &raw mut app_ptr,
     );
 
@@ -661,7 +658,7 @@ fn log_sync(path: &str, msg: &str) {
         .append(true)
         .open(path)
         .and_then(|mut f| writeln!(
-            f, "[{:02}:{:02}:{:02}] [sync] {}", hours, minutes, seconds, msg
+            f, "[{hours:02}:{minutes:02}:{seconds:02}] [sync] {msg}"
         ));
 }
 

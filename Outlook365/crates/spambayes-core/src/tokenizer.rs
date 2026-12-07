@@ -716,7 +716,7 @@ impl Tokenizer {
             let url_bytes = &bytes[start..];
             let url_end = url_bytes
                 .iter()
-                .position(|b| b.is_ascii_whitespace())
+                .position(u8::is_ascii_whitespace)
                 .unwrap_or(url_bytes.len());
 
             // Get the portion after the scheme
@@ -774,7 +774,7 @@ impl Tokenizer {
     /// - For words containing high-bit (non-ASCII) characters, yields an
     ///   "8bit%:<percentage>" token indicating the proportion of high-bit chars.
     ///
-    /// Optimized: uses extend_from_slice and itoa-style formatting to minimize allocations.
+    /// Optimized: uses `extend_from_slice` and itoa-style formatting to minimize allocations.
     #[must_use]
     pub fn tokenize_word(&self, word: &str) -> Vec<Vec<u8>> {
         let mut tokens = Vec::with_capacity(3);

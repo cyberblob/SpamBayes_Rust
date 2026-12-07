@@ -36,9 +36,6 @@ struct FilterNowDialogInner {
     folder_label: gtk4::Label,
     /// "Perform all filter actions" radio button (group leader).
     action_all_radio: gtk4::CheckButton,
-    /// "Score messages, but don't perform filter action" radio button.
-    #[allow(dead_code)]
-    action_score_only_radio: gtk4::CheckButton,
     /// "Unread mail" checkbox.
     only_unread_check: gtk4::CheckButton,
     /// "Mail never previously spam filtered" checkbox.
@@ -268,7 +265,6 @@ impl FilterNowDialog {
             window,
             folder_label,
             action_all_radio,
-            action_score_only_radio,
             only_unread_check,
             only_unseen_check,
             progress_bar,

@@ -191,9 +191,7 @@ impl ConfigChain {
         // Determine data directory: parent of first valid file, or current dir as fallback.
         let data_directory = first_valid_path
             .as_ref()
-            .and_then(|p| p.parent())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+            .and_then(|p| p.parent()).map_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")), PathBuf::from);
 
         let config = AppConfig::from_ini_data(&merged);
 
@@ -364,6 +362,26 @@ mod tests {
         assert_eq!(chain.config().filter.spam_threshold, 80.0);
         // Default file's value persists where profile doesn't override
         assert_eq!(chain.config().filter.unsure_threshold, 25.0);
+    }
+
+    #[test]
+    fn load_profile_roni_mode_overrides_default_file() {
+        use crate::options::RoniMode;
+        let tmp = tempfile::tempdir().unwrap();
+        let chain = with_fake_appdata(tmp.path(), || {
+            let data_dir = tmp.path().join("SpamBayes");
+            fs::create_dir_all(&data_dir).unwrap();
+            fs::write(
+                data_dir.join("default_bayes_customize.ini"),
+                "[Training]\nroni_mode = strict\n",
+            ).unwrap();
+            fs::write(
+                data_dir.join("testprofile_bayes_customize.ini"),
+                "[Training]\nroni_mode = Disabled\n",
+            ).unwrap();
+            ConfigChain::load("TestProfile").unwrap()
+        });
+        assert_eq!(chain.config().training.roni_mode, RoniMode::Disabled);
     }
 
     // ─── Test: load with only profile file → profile values + built-in defaults ─

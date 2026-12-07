@@ -31,7 +31,6 @@ use spambayes_core::classifier::Classifier;
 use spambayes_core::tokenizer::Tokenizer;
 use spambayes_core::Classification;
 use spambayes_mapi::MsgStoreError;
-use spambayes_storage::{MessageDatabase, StorageBackend};
 
 use crate::statistics::StatisticsManager;
 use crate::logger::Logger;
@@ -369,16 +368,11 @@ pub struct FilterResult {
 /// The classifier, storage, and message database are wrapped in `Arc<Mutex<_>>`
 /// to allow shared access from multiple threads (e.g., the filter timer and
 /// the UI thread).
-#[allow(dead_code)]
 pub struct FilterEngine {
     /// Filter configuration (thresholds, actions, timer settings).
     config: FilterConfig,
     /// The Bayesian classifier used for scoring.
     classifier: Arc<Mutex<Classifier>>,
-    /// Persistence backend for classifier token data.
-    storage: Arc<Mutex<Box<dyn StorageBackend>>>,
-    /// Per-message metadata database.
-    message_db: Arc<Mutex<Box<dyn MessageDatabase>>>,
     /// Email tokenizer for extracting scoring features.
     tokenizer: Tokenizer,
     /// Optional statistics observer for classification tracking.
@@ -392,15 +386,11 @@ impl FilterEngine {
     pub fn new(
         config: FilterConfig,
         classifier: Arc<Mutex<Classifier>>,
-        storage: Arc<Mutex<Box<dyn StorageBackend>>>,
-        message_db: Arc<Mutex<Box<dyn MessageDatabase>>>,
         statistics: Option<StatisticsManager>,
     ) -> Self {
         Self {
             config,
             classifier,
-            storage,
-            message_db,
             tokenizer: Tokenizer::with_defaults(),
             statistics,
             logger: None,
@@ -411,16 +401,12 @@ impl FilterEngine {
     pub fn with_tokenizer(
         config: FilterConfig,
         classifier: Arc<Mutex<Classifier>>,
-        storage: Arc<Mutex<Box<dyn StorageBackend>>>,
-        message_db: Arc<Mutex<Box<dyn MessageDatabase>>>,
         tokenizer: Tokenizer,
         statistics: Option<StatisticsManager>,
     ) -> Self {
         Self {
             config,
             classifier,
-            storage,
-            message_db,
             tokenizer,
             statistics,
             logger: None,
@@ -512,6 +498,7 @@ impl FilterEngine {
     }
 
     /// Returns a reference to the classifier Arc for inspection.
+    #[must_use]
     pub fn classifier(&self) -> &Arc<Mutex<Classifier>> {
         &self.classifier
     }
@@ -636,7 +623,7 @@ impl FilterEngine {
                         let folder_str = fid.to_ini_str();
                         if let Some(logger) = &self.logger {
                             logger.verbose("filter", &format!(
-                                "filter_message: moving to folder '{}'", folder_str
+                                "filter_message: moving to folder '{folder_str}'"
                             ));
                         }
                         if let Err(e) = message.move_to(&folder_str) {
@@ -664,7 +651,7 @@ impl FilterEngine {
                         let folder_str = fid.to_ini_str();
                         if let Some(logger) = &self.logger {
                             logger.verbose("filter", &format!(
-                                "filter_message: copying to folder '{}'", folder_str
+                                "filter_message: copying to folder '{folder_str}'"
                             ));
                         }
                         if let Err(e) = message.copy_to(&folder_str) {
@@ -797,8 +784,7 @@ impl FilterEngine {
 
         if let Some(logger) = &self.logger {
             logger.verbose("filter", &format!(
-                "set_cleanup_timestamp_if_missing: timestamp {} set successfully",
-                timestamp
+                "set_cleanup_timestamp_if_missing: timestamp {timestamp} set successfully"
             ));
         }
     }
@@ -882,14 +868,14 @@ impl FilterEngine {
             let timestamp = if let Some(FieldValue::Integer(ts)) = msg.get_field(CLEANUP_FIELD) {
                 if let Some(logger) = &self.logger {
                     logger.verbose("filter", &format!(
-                        "cleanup_old_spam: using CleanupTimestamp={}", ts
+                        "cleanup_old_spam: using CleanupTimestamp={ts}"
                     ));
                 }
                 Some(ts)
             } else if let Some(FieldValue::Integer(ts)) = msg.get_field("ReceivedTime") {
                 if let Some(logger) = &self.logger {
                     logger.verbose("filter", &format!(
-                        "cleanup_old_spam: using ReceivedTime fallback={}", ts
+                        "cleanup_old_spam: using ReceivedTime fallback={ts}"
                     ));
                 }
                 Some(ts)
@@ -923,7 +909,7 @@ impl FilterEngine {
                 // Message has exceeded retention period — delete it.
                 if let Some(logger) = &self.logger {
                     logger.verbose("filter", &format!(
-                        "cleanup_old_spam: deleting message (age={} days)", age_days
+                        "cleanup_old_spam: deleting message (age={age_days} days)"
                     ));
                 }
                 match msg.delete() {
@@ -1220,45 +1206,8 @@ impl FilterEngine {
 mod tests {
     use super::*;
     use spambayes_config::{FilterNowConfig, FolderId};
-    use spambayes_storage::{ClassifierState, MessageInfo, StorageError, WordChange};
     use std::cell::RefCell;
     use std::collections::HashMap;
-
-    // ── Mock StorageBackend ──────────────────────────────────────────────
-
-    struct MockStorage;
-
-    impl StorageBackend for MockStorage {
-        fn load(&mut self) -> Result<ClassifierState, StorageError> {
-            Ok(ClassifierState::default())
-        }
-
-        fn store(
-            &mut self,
-            _state: &ClassifierState,
-            _changed: &HashMap<Vec<u8>, WordChange>,
-        ) -> Result<(), StorageError> {
-            Ok(())
-        }
-
-        fn close(&mut self) -> Result<(), StorageError> {
-            Ok(())
-        }
-    }
-
-    // ── Mock MessageDatabase ─────────────────────────────────────────────
-
-    struct MockMessageDb;
-
-    impl MessageDatabase for MockMessageDb {
-        fn load_msg(&self, _search_key: &[u8]) -> Option<MessageInfo> {
-            None
-        }
-
-        fn store_msg(&mut self, _search_key: &[u8], _info: &MessageInfo) {}
-
-        fn remove_msg(&mut self, _search_key: &[u8]) {}
-    }
 
     // ── Mock FilterableMessage ───────────────────────────────────────────
 
@@ -1290,11 +1239,6 @@ mod tests {
         fn with_field(self, name: &str, value: FieldValue) -> Self {
             self.fields.borrow_mut().insert(name.to_string(), value);
             self
-        }
-
-        #[allow(dead_code)]
-        fn set_save_error(&self, err: MsgStoreError) {
-            *self.save_error.borrow_mut() = Some(err);
         }
 
         fn set_field_error(&self, err: MsgStoreError) {
@@ -1417,12 +1361,7 @@ mod tests {
 
     fn make_engine(config: FilterConfig) -> FilterEngine {
         let classifier = Arc::new(Mutex::new(Classifier::with_defaults()));
-        let storage: Arc<Mutex<Box<dyn StorageBackend>>> =
-            Arc::new(Mutex::new(Box::new(MockStorage)));
-        let message_db: Arc<Mutex<Box<dyn MessageDatabase>>> =
-            Arc::new(Mutex::new(Box::new(MockMessageDb)));
-
-        FilterEngine::new(config, classifier, storage, message_db, None)
+        FilterEngine::new(config, classifier, None)
     }
 
     fn default_general_config() -> GeneralConfig {
@@ -3792,7 +3731,6 @@ mod cleanup_freeze_bug_condition_tests {
     use super::*;
     use proptest::prelude::*;
     use spambayes_config::FolderId;
-    use spambayes_storage::{ClassifierState, MessageInfo, StorageError, WordChange};
     use std::cell::RefCell;
     use std::collections::{BTreeSet, HashMap};
     use std::rc::Rc;
@@ -3806,32 +3744,6 @@ mod cleanup_freeze_bug_condition_tests {
     /// Max log lines allowed per run (progress lines + one summary).
     const LOG_LINE_BUDGET: usize = 50;
     const RETENTION_DAYS: u32 = 30;
-
-    struct NoStorage;
-    impl StorageBackend for NoStorage {
-        fn load(&mut self) -> Result<ClassifierState, StorageError> {
-            Ok(ClassifierState::default())
-        }
-        fn store(
-            &mut self,
-            _s: &ClassifierState,
-            _c: &HashMap<Vec<u8>, WordChange>,
-        ) -> Result<(), StorageError> {
-            Ok(())
-        }
-        fn close(&mut self) -> Result<(), StorageError> {
-            Ok(())
-        }
-    }
-
-    struct NoDb;
-    impl MessageDatabase for NoDb {
-        fn load_msg(&self, _k: &[u8]) -> Option<MessageInfo> {
-            None
-        }
-        fn store_msg(&mut self, _k: &[u8], _i: &MessageInfo) {}
-        fn remove_msg(&mut self, _k: &[u8]) {}
-    }
 
     /// Shared counters observed by the mock provider and messages.
     #[derive(Default)]
@@ -3936,8 +3848,6 @@ mod cleanup_freeze_bug_condition_tests {
         let mut engine = FilterEngine::new(
             config,
             Arc::new(Mutex::new(Classifier::with_defaults())),
-            Arc::new(Mutex::new(Box::new(NoStorage) as Box<dyn StorageBackend>)),
-            Arc::new(Mutex::new(Box::new(NoDb) as Box<dyn MessageDatabase>)),
             None,
         );
         engine.set_logger(Arc::clone(&logger));
@@ -4097,7 +4007,6 @@ mod cleanup_batch_tests {
     use super::*;
     use proptest::prelude::*;
     use spambayes_config::FolderId;
-    use spambayes_storage::{ClassifierState, MessageInfo, StorageError, WordChange};
     use std::cell::RefCell;
     use std::collections::{BTreeSet, HashMap};
     use std::rc::Rc;
@@ -4158,32 +4067,6 @@ mod cleanup_batch_tests {
     }
 
     // ── Mock batch provider ──────────────────────────────────────────────
-
-    struct NoStorage;
-    impl StorageBackend for NoStorage {
-        fn load(&mut self) -> Result<ClassifierState, StorageError> {
-            Ok(ClassifierState::default())
-        }
-        fn store(
-            &mut self,
-            _s: &ClassifierState,
-            _c: &HashMap<Vec<u8>, WordChange>,
-        ) -> Result<(), StorageError> {
-            Ok(())
-        }
-        fn close(&mut self) -> Result<(), StorageError> {
-            Ok(())
-        }
-    }
-
-    struct NoDb;
-    impl MessageDatabase for NoDb {
-        fn load_msg(&self, _k: &[u8]) -> Option<MessageInfo> {
-            None
-        }
-        fn store_msg(&mut self, _k: &[u8], _i: &MessageInfo) {}
-        fn remove_msg(&mut self, _k: &[u8]) {}
-    }
 
     /// Spec for one mock message: (cleanup age secs, received age secs, delete fails).
     type Spec = (Option<i64>, Option<i64>, bool);
@@ -4295,8 +4178,6 @@ mod cleanup_batch_tests {
         let mut e = FilterEngine::new(
             config,
             Arc::new(Mutex::new(Classifier::with_defaults())),
-            Arc::new(Mutex::new(Box::new(NoStorage) as Box<dyn StorageBackend>)),
-            Arc::new(Mutex::new(Box::new(NoDb) as Box<dyn MessageDatabase>)),
             None,
         );
         if let Some(p) = with_log {

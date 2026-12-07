@@ -62,8 +62,8 @@ pub use folder_id::{format_folder_id_list, parse_folder_id_list};
 pub use ini_parser::{IniData, IniFile, SectionData, merge_ini_data};
 pub use options::{
     AppConfig, CalendarConfig, CalendarSpamAction, ExperimentalConfig, FilterAction, FilterConfig,
-    FilterNowConfig, GeneralConfig, MessageReadState, NotificationConfig, TrainingConfig,
-    UpdateCheckInterval,
+    FilterNowConfig, GeneralConfig, MessageReadState, NotificationConfig, RoniMode,
+    TrainingConfig, UpdateCheckInterval,
 };
 pub use migration::{
     detect_python_config, detect_python_config_in, migrate_python_config, rust_config_exists,

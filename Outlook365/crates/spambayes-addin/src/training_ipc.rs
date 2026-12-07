@@ -92,6 +92,10 @@ pub struct TrainStatus {
     pub total_processed: u32,
     pub new_entries: u32,
     pub errors: u32,
+    #[serde(default)]
+    pub rejected_roni: u32,
+    #[serde(default)]
+    pub skipped_self_filtered: u32,
     pub message: String,
 }
 
@@ -186,7 +190,7 @@ pub fn start_job(
                     progress_cancelled.store(true, Ordering::SeqCst);
                 }
                 let Ok(mut last) = last_write.lock() else { return };
-                let due = last.map_or(true, |t| t.elapsed() >= Duration::from_millis(200));
+                let due = last.is_none_or(|t| t.elapsed() >= Duration::from_millis(200));
                 if due || current >= total {
                     *last = Some(Instant::now());
                     let _ = write_json_atomic(
@@ -214,8 +218,10 @@ pub fn start_job(
                 logger.info(
                     "training_ipc",
                     &format!(
-                        "Training request {} complete: processed={}, new={}, errors={}",
-                        req.id, r.total_processed, r.new_entries, r.errors
+                        "Training request {} complete: processed={}, new={}, errors={}, \
+                         rejected_roni={}, skipped_self_filtered={}",
+                        req.id, r.total_processed, r.new_entries, r.errors,
+                        r.rejected_roni, r.skipped_self_filtered
                     ),
                 );
                 TrainStatus {
@@ -224,6 +230,8 @@ pub fn start_job(
                     total_processed: r.total_processed,
                     new_entries: r.new_entries,
                     errors: r.errors,
+                    rejected_roni: r.rejected_roni,
+                    skipped_self_filtered: r.skipped_self_filtered,
                     ..TrainStatus::default()
                 }
             }
@@ -382,6 +390,8 @@ impl crate::gui::tabs::training::TrainingExecutor for AddinTrainingExecutor {
                             total_processed: s.total_processed,
                             new_entries: s.new_entries,
                             errors: s.errors,
+                            rejected_roni: s.rejected_roni,
+                            skipped_self_filtered: s.skipped_self_filtered,
                         });
                     }
                     STATE_ERROR => return Err(s.message),

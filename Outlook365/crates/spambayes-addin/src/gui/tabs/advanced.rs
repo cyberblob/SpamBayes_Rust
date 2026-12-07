@@ -17,7 +17,7 @@ use gtk4::{
 use gtk4::glib;
 
 use std::cell::Cell;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::rc::Rc;
 
 use spambayes_config::{AppConfig, UpdateCheckInterval};
@@ -32,6 +32,7 @@ pub struct AdvancedValues {
     pub timer_start_delay: f64,
     pub timer_interval: f64,
     pub timer_only_receive_folders: bool,
+    pub startup_scan_max_items: u32,
     pub verbose: u32,
     pub save_spam_info: bool,
     pub update_check_interval: UpdateCheckInterval,
@@ -65,6 +66,8 @@ pub struct AdvancedTab {
     pub interval_entry: Entry,
     /// "Only for folders that receive new mail" checkbox.
     pub only_receive_check: CheckButton,
+    /// "Startup scan: newest items to check" entry (0 = all).
+    pub startup_scan_limit_entry: Entry,
 
     // ─── Diagnostics values (stored from sub-dialog) ─────────────────────
     /// Current verbosity level (updated when diagnostics dialog saves).
@@ -210,6 +213,21 @@ impl AdvancedTab {
             "Only process folders that receive new mail, not sent items or archives.",
         ));
         timer_box.append(&only_receive_check);
+        // Startup scan limit (0 = scan everything)
+        let scan_limit_row = GtkBox::new(Orientation::Horizontal, 8);
+        let scan_limit_label = Label::new(Some("Startup scan: newest items to check (0 = all):"));
+        scan_limit_label.set_halign(Align::Start);
+        let startup_scan_limit_entry = Entry::new();
+        startup_scan_limit_entry.set_width_chars(8);
+        startup_scan_limit_entry.set_text(&config.filter.startup_scan_max_items.to_string());
+        startup_scan_limit_entry.set_tooltip_text(Some(
+            "After send/receive finishes, the add-in checks existing items in the watched \
+             folder. Limit this to the newest N items to avoid slowing Outlook with very \
+             large folders. 0 checks every item.",
+        ));
+        scan_limit_row.append(&scan_limit_label);
+        scan_limit_row.append(&startup_scan_limit_entry);
+        timer_box.append(&scan_limit_row);
 
         timer_frame.set_child(Some(&timer_box));
         content_box.append(&timer_frame);
@@ -495,6 +513,7 @@ impl AdvancedTab {
             interval_scale,
             interval_entry,
             only_receive_check,
+            startup_scan_limit_entry,
             verbose,
             save_spam_info,
             update_interval_dropdown,
@@ -514,6 +533,12 @@ impl AdvancedTab {
             timer_start_delay: self.start_delay_scale.value(),
             timer_interval: self.interval_scale.value(),
             timer_only_receive_folders: self.only_receive_check.is_active(),
+            startup_scan_max_items: self
+                .startup_scan_limit_entry
+                .text()
+                .trim()
+                .parse::<u32>()
+                .unwrap_or(0),
             verbose: self.verbose.get(),
             save_spam_info: self.save_spam_info.get(),
             update_check_interval,
@@ -533,6 +558,15 @@ impl AdvancedTab {
         let parent_window = btn
             .root()
             .and_then(|root| root.downcast::<Window>().ok());
+
+        if !crate::version_manifest::is_safe_download_url(update_url) {
+            Self::show_update_result(
+                parent_window.as_ref(),
+                "Update Check Failed",
+                "The update URL must be a plain https:// URL.",
+            );
+            return;
+        }
 
         // Fetch manifest synchronously (acceptable for a user-triggered button click).
         let result = ureq::get(update_url)
@@ -721,11 +755,15 @@ impl AdvancedTab {
 
     /// Open a URL in the default browser.
     fn open_url(url: &str) {
+        // The URL may come from a remote manifest. Reject anything but a plain
+        // https URL, and avoid `cmd /C start`, which re-parses `&`, `|` and `^`.
+        if !crate::version_manifest::is_safe_download_url(url) {
+            return;
+        }
         #[cfg(target_os = "windows")]
         {
-            let _ = std::process::Command::new("cmd")
-                .args(["/C", "start", "", url])
-                .spawn();
+            // explorer.exe hands URLs to the default browser without a shell.
+            let _ = std::process::Command::new("explorer").arg(url).spawn();
         }
         #[cfg(not(target_os = "windows"))]
         {

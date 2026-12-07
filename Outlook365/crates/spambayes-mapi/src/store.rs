@@ -907,7 +907,7 @@ fn hex_encode(bytes: &[u8]) -> String {
 }
 
 /// `PR_LONGTERM_ENTRYID_FROM_TABLE` — permanent entry ID of a table row
-/// (PT_BINARY). Table `PR_ENTRYID` values may be short-term.
+/// (`PT_BINARY`). Table `PR_ENTRYID` values may be short-term.
 const PR_LONGTERM_ENTRYID_FROM_TABLE: u32 = 0x6670_0102;
 
 /// `MAPI_UNICODE` flag — request Unicode string properties.
@@ -917,10 +917,6 @@ const MAPI_UNICODE_FLAG: u32 = 0x80000000;
 
 /// `PR_MESSAGE_CLASS_W` — Unicode message class (e.g., "IPM.Note").
 const PR_MESSAGE_CLASS_W: u32 = 0x001A_001F; // PT_UNICODE
-
-/// `PR_MESSAGE_CLASS_A` — ANSI message class (fallback).
-#[allow(dead_code)]
-const PR_MESSAGE_CLASS_A: u32 = 0x001A_001E; // PT_STRING8
 
 // ─── Message Iterator ────────────────────────────────────────────────────────
 

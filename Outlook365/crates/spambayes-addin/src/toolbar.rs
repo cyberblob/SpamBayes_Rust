@@ -261,7 +261,7 @@ impl ToolbarManager {
         }
 
         let _ = std::fs::OpenOptions::new().append(true).open(&debug_path)
-            .and_then(|mut f| { use std::io::Write; writeln!(f, "toolbar: got ActiveExplorer={:?}", explorer) });
+            .and_then(|mut f| { use std::io::Write; writeln!(f, "toolbar: got ActiveExplorer={explorer:?}") });
 
         // 2. Get Explorer.CommandBars
         let cmd_bars_result = dispatch_get(explorer, "CommandBars");
@@ -276,7 +276,7 @@ impl ToolbarManager {
         }
 
         let _ = std::fs::OpenOptions::new().append(true).open(&debug_path)
-            .and_then(|mut f| { use std::io::Write; writeln!(f, "toolbar: got CommandBars={:?}", command_bars) });
+            .and_then(|mut f| { use std::io::Write; writeln!(f, "toolbar: got CommandBars={command_bars:?}") });
 
         // 3. Try to find existing "SpamBayes" toolbar, or create one
         let toolbar = dispatch_invoke_method(

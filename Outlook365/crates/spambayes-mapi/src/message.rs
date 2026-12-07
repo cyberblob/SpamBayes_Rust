@@ -76,10 +76,6 @@ const PR_PARENT_ENTRYID: u32 = 0x0E09_0102; // PT_BINARY
 /// `MSGFLAG_READ` - message has been read.
 const MSGFLAG_READ: i32 = 0x00000001;
 
-/// `MSGFLAG_UNSENT` - message has not been sent yet.
-#[allow(dead_code)]
-const MSGFLAG_UNSENT: i32 = 0x00000008;
-
 /// `MESSAGE_MOVE` flag for `CopyMessages` - move instead of copy.
 const MESSAGE_MOVE: u32 = 0x00000001;
 

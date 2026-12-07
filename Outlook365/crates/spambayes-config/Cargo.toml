@@ -6,7 +6,6 @@ license.workspace = true
 description = "Configuration system with INI read/write"
 
 [dependencies]
-spambayes-core = { path = "../spambayes-core" }
 indexmap = { workspace = true }
 thiserror = { workspace = true }
 

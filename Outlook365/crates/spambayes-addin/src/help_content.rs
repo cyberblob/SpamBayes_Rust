@@ -80,6 +80,26 @@ pub mod sections {
         ),
     };
 
+    /// Help content for the "Training protection (RONI)" setting on the Training tab.
+    pub const TRAINING_PROTECTION: HelpEntry = HelpEntry {
+        title: "Training protection (RONI)",
+        description: "Protects the classifier from training-poisoning attacks, where crafted \
+            spam is trained so that it teaches SpamBayes to mark good mail as spam. Before a \
+            message is learned as spam, it is checked for abnormal size or word content and \
+            tested against a pool of known messages to see whether learning it would raise \
+            the number of good messages misclassified. Messages that fail are not learned. \
+            Disabled: no checks; SpamBayes learns exactly as it did before this feature \
+            existed. Lenient (default): rejects only clearly abnormal messages. Strict: \
+            uses tighter limits and also skips automatic training on messages that \
+            SpamBayes itself filtered as spam.",
+        tips: Some(
+            "• Choose Disabled to restore the original default learning behavior\n\
+             • Messages you train explicitly with the Spam button are never skipped for being self-filtered\n\
+             • Rejected messages are counted in the training results and the debug log\n\
+             • A change takes effect for the next training operation"
+        ),
+    };
+
     /// Help content for the Notification section of the Manager dialog.
     pub const NOTIFICATION: HelpEntry = HelpEntry {
         title: "Notification",

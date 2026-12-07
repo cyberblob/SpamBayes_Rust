@@ -28,7 +28,7 @@ path = "src/bin/mapi_test.rs"
 
 [features]
 default = []
-gui = ["dep:gtk4", "dep:glib"]
+gui = ["dep:gtk4", "dep:glib", "dep:crossbeam-channel"]
 
 [dependencies]
 spambayes-core = { path = "../spambayes-core" }
@@ -44,7 +44,8 @@ serde_json = "1"
 ureq = "2"
 gtk4 = { version = "0.9", features = ["v4_12"], optional = true }
 glib = { version = "0.20", optional = true }
-crossbeam-channel = "0.5"
+# Used only by the GUI (feature = "gui") modules.
+crossbeam-channel = { version = "0.5", optional = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

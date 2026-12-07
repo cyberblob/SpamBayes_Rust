@@ -32,21 +32,9 @@ use std::path::Path;
 use spambayes_config::{AppConfig, FolderId};
 use spambayes_mapi::{Folder, MessageStoreOps, MsgStoreError};
 
-use crate::help_content::sections;
-use crate::help_content::tooltips::WIZARD_TOOLTIPS;
-use crate::help_content::HelpEntry;
-use crate::help_dialog::show_help;
-use crate::tooltip_manager::TooltipManager;
-
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
-use windows::Win32::UI::WindowsAndMessaging::{
-    EndDialog, GetDlgItem, GetWindowLongPtrW, MessageBoxW, SetDlgItemTextW,
-    SetWindowLongPtrW, ShowWindow, GWLP_USERDATA, MB_ICONERROR, MB_OK, SW_HIDE, SW_SHOW,
-    WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_INITDIALOG,
-};
+use windows::Win32::Foundation::HWND;
+use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
 
 // ─── Constants ───────────────────────────────────────────────────────────────
 
@@ -55,33 +43,6 @@ const DEFAULT_SPAM_FOLDER_NAME: &str = "SpamBayes Junk E-Mail";
 
 /// Default name for the unsure destination folder.
 const DEFAULT_UNSURE_FOLDER_NAME: &str = "SpamBayes Junk Suspects";
-
-/// WM_HELP message constant (sent when F1 is pressed in a dialog).
-const WM_HELP: u32 = 0x0053;
-
-// Dialog control IDs (will be defined in resource file; placeholders here).
-#[allow(dead_code)]
-const IDD_WIZARD: u32 = 2000;
-#[allow(dead_code)]
-const IDC_BACK: u16 = 2001;
-#[allow(dead_code)]
-const IDC_NEXT: u16 = 2002;
-#[allow(dead_code)]
-const IDC_CANCEL: u16 = 2003;
-#[allow(dead_code)]
-const IDC_FINISH: u16 = 2004;
-
-// ─── Wizard Inline Help Label Control ID ─────────────────────────────────────
-//
-// Static text control that displays page-specific explanatory text.
-// Content is updated from `help_content::sections::WIZARD_*` entries
-// during page transitions.
-//
-// **Validates: Requirements 2.2, 2.3**
-
-/// Inline help label for the current wizard page description.
-#[allow(dead_code)]
-const IDC_WIZARD_PAGE_DESCRIPTION: u16 = 2010;
 
 // ─── Wizard Page ─────────────────────────────────────────────────────────────
 
@@ -349,10 +310,6 @@ pub struct ConfigWizard {
     state: WizardState,
     /// Dialog handle (set when the dialog is created).
     hwnd: HWND,
-    /// Tooltip manager for wizard navigation controls.
-    ///
-    /// Created during WM_INITDIALOG, destroyed on WM_DESTROY.
-    tooltip_manager: Option<TooltipManager>,
 }
 
 impl ConfigWizard {
@@ -364,7 +321,6 @@ impl ConfigWizard {
         Self {
             state: WizardState::new_with_receive_folders(receive_folder_ids),
             hwnd: HWND::default(),
-            tooltip_manager: None,
         }
     }
 
@@ -628,123 +584,6 @@ impl ConfigWizard {
         }
     }
 
-    /// Win32 dialog procedure callback for the wizard.
-    ///
-    /// Handles dialog messages: initialization, button clicks (Back, Next,
-    /// Cancel, Finish), and page transitions.
-    ///
-    /// # Safety
-    ///
-    /// Called by the Windows message dispatcher. The `lparam` on
-    /// `WM_INITDIALOG` carries a pointer to the `ConfigWizard` instance.
-    #[allow(dead_code)]
-    unsafe extern "system" fn dialog_proc(
-        hwnd: HWND,
-        msg: u32,
-        wparam: WPARAM,
-        _lparam: LPARAM,
-    ) -> isize {
-        match msg {
-            WM_INITDIALOG => {
-                // Store the wizard pointer in window user data for later retrieval.
-                SetWindowLongPtrW(hwnd, GWLP_USERDATA, _lparam.0 as _);
-
-                // Create tooltip manager and register wizard tooltips.
-                let instance = GetModuleHandleW(None).unwrap_or_default();
-                let tooltip_mgr = TooltipManager::new(hwnd, instance.into());
-                tooltip_mgr.register_tooltips(hwnd, WIZARD_TOOLTIPS);
-
-                // Store tooltip manager on the ConfigWizard instance.
-                let wizard_ptr = _lparam.0 as *mut ConfigWizard;
-                if !wizard_ptr.is_null() {
-                    (*wizard_ptr).hwnd = hwnd;
-                    (*wizard_ptr).tooltip_manager = Some(tooltip_mgr);
-                }
-
-                // Set initial button states: Back disabled on Welcome page,
-                // Finish hidden until last page, Next visible.
-                Self::update_button_states(hwnd, WizardPage::Welcome);
-
-                // Set initial page help text.
-                Self::update_page_help_text(hwnd, WizardPage::Welcome);
-
-                1 // Return TRUE to accept default focus
-            }
-            WM_COMMAND => {
-                let control_id = (wparam.0 & 0xFFFF) as u16;
-                match control_id {
-                    IDC_BACK => {
-                        // Navigate to previous page.
-                        let wizard_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA)
-                            as *mut ConfigWizard;
-                        if !wizard_ptr.is_null() {
-                            let wizard = &mut *wizard_ptr;
-                            if wizard.state.go_back() {
-                                let page = wizard.state.current_page();
-                                Self::update_page_help_text(hwnd, page);
-                                Self::update_button_states(hwnd, page);
-                            }
-                        }
-                        0
-                    }
-                    IDC_NEXT => {
-                        // Navigate to next page.
-                        let wizard_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA)
-                            as *mut ConfigWizard;
-                        if !wizard_ptr.is_null() {
-                            let wizard = &mut *wizard_ptr;
-                            if wizard.state.advance() {
-                                let page = wizard.state.current_page();
-                                Self::update_page_help_text(hwnd, page);
-                                Self::update_button_states(hwnd, page);
-                            }
-                        }
-                        0
-                    }
-                    IDC_CANCEL => {
-                        // Cancel the wizard
-                        let _ = EndDialog(hwnd, 0);
-                        0
-                    }
-                    IDC_FINISH => {
-                        // Attempt to commit and close
-                        let _ = EndDialog(hwnd, 1);
-                        0
-                    }
-                    _ => 0,
-                }
-            }
-            WM_DESTROY => {
-                // Destroy tooltip manager to clean up the tooltip control window.
-                let wizard_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA)
-                    as *mut ConfigWizard;
-                if !wizard_ptr.is_null() {
-                    if let Some(ref tooltip_mgr) = (*wizard_ptr).tooltip_manager {
-                        tooltip_mgr.destroy();
-                    }
-                    (*wizard_ptr).tooltip_manager = None;
-                }
-                0
-            }
-            WM_CLOSE => {
-                let _ = EndDialog(hwnd, 0);
-                0
-            }
-            WM_HELP => {
-                // Show page-specific help for the current wizard step.
-                // Retrieve the wizard pointer from user data to get the current page.
-                let wizard_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA)
-                    as *const ConfigWizard;
-                if !wizard_ptr.is_null() {
-                    let entry = Self::help_entry_for_page((*wizard_ptr).state.current_page);
-                    show_help(hwnd, entry);
-                }
-                1 // Handled
-            }
-            _ => 0,
-        }
-    }
-
     /// Returns a reference to the current wizard state.
     #[must_use]
     pub fn state(&self) -> &WizardState {
@@ -754,85 +593,6 @@ impl ConfigWizard {
     /// Returns a mutable reference to the wizard state.
     pub fn state_mut(&mut self) -> &mut WizardState {
         &mut self.state
-    }
-
-    // ─── Wizard Inline Help Label Infrastructure ─────────────────────────────
-
-    /// Return the `HelpEntry` for a given wizard page.
-    ///
-    /// Maps each wizard page to its corresponding help content constant
-    /// from `help_content::sections`. Used by the WM_HELP handler and
-    /// the inline page description updater.
-    ///
-    /// **Validates: Requirements 2.2, 3.5**
-    #[must_use]
-    fn help_entry_for_page(page: WizardPage) -> &'static HelpEntry {
-        match page {
-            WizardPage::Welcome => &sections::WIZARD_WELCOME,
-            WizardPage::WatchFolders => &sections::WIZARD_WATCH_FOLDERS,
-            WizardPage::SpamFolder => &sections::WIZARD_SPAM_FOLDER,
-            WizardPage::UnsureFolder => &sections::WIZARD_UNSURE_FOLDER,
-            WizardPage::TrainingFolders => &sections::WIZARD_TRAINING_FOLDERS,
-            WizardPage::Finish => &sections::WIZARD_FINISH,
-        }
-    }
-
-    /// Update the wizard page description label with help content for the
-    /// current page.
-    ///
-    /// Called during page transitions (when the user clicks Next or Back)
-    /// to display explanatory text about what the current wizard step
-    /// configures and why.
-    ///
-    /// **Validates: Requirements 2.2, 2.3**
-    ///
-    /// # Safety
-    ///
-    /// Caller must ensure `hwnd` is a valid dialog window handle.
-    unsafe fn update_page_help_text(hwnd: HWND, page: WizardPage) {
-        let entry = Self::help_entry_for_page(page);
-        let wide: Vec<u16> = entry
-            .description
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
-        let _ = SetDlgItemTextW(
-            hwnd,
-            i32::from(IDC_WIZARD_PAGE_DESCRIPTION),
-            PCWSTR::from_raw(wide.as_ptr()),
-        );
-    }
-
-    /// Update wizard navigation button states based on the current page.
-    ///
-    /// - **Back** is disabled on the Welcome page (no previous page).
-    /// - **Next** is hidden on the Finish page (replaced by Finish button).
-    /// - **Finish** is shown only on the Finish page.
-    ///
-    /// # Safety
-    ///
-    /// Caller must ensure `hwnd` is a valid dialog window handle.
-    unsafe fn update_button_states(hwnd: HWND, page: WizardPage) {
-        let back_hwnd = GetDlgItem(hwnd, i32::from(IDC_BACK));
-        let next_hwnd = GetDlgItem(hwnd, i32::from(IDC_NEXT));
-        let finish_hwnd = GetDlgItem(hwnd, i32::from(IDC_FINISH));
-
-        // Back button: disabled on Welcome (first page), enabled otherwise.
-        if let Ok(h) = back_hwnd {
-            let _ = EnableWindow(h, page != WizardPage::Welcome);
-        }
-
-        // Next button: hidden on Finish page, visible on all others.
-        if let Ok(h) = next_hwnd {
-            let show = if page == WizardPage::Finish { SW_HIDE } else { SW_SHOW };
-            let _ = ShowWindow(h, show);
-        }
-
-        // Finish button: visible only on Finish page, hidden otherwise.
-        if let Ok(h) = finish_hwnd {
-            let show = if page == WizardPage::Finish { SW_SHOW } else { SW_HIDE };
-            let _ = ShowWindow(h, show);
-        }
     }
 }
 

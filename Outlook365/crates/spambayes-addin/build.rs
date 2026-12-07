@@ -23,8 +23,7 @@ fn main() {
     let (year, month, day) = days_to_ymd(days);
 
     let build_id = format!(
-        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z ({})",
-        year, month, day, hour, minute, second, now
+        "{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z ({now})"
     );
 
     println!("cargo:rustc-env=SPAMBAYES_BUILD_ID={build_id}");

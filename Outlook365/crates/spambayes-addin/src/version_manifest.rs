@@ -29,18 +29,18 @@ pub const CURRENT_BUILD_ID: &str = env!("SPAMBAYES_BUILD_ID");
 /// Example JSON:
 /// ```json
 /// {
-///   "version": "0.3.0-alpha.11",
+///   "version": "/",
 ///   "build_number": 1752500000,
 ///   "release_date": "2026-07-14",
 ///   "download_url": "https://github.com/cyberblob/SpamBayes_Rust/releases/latest",
-///   "installer_url": "https://github.com/cyberblob/SpamBayes_Rust/releases/download/v0.3.0-alpha.11/SpamBayes_Outlook_Setup_0.3.0a11.exe",
+///   "installer_url": "https://github.com/cyberblob/SpamBayes_Rust/releases/download/v//SpamBayes_Outlook_Setup_0.3.0a13.exe",
 ///   "release_notes": "Bug fixes and performance improvements.",
 ///   "min_version": "0.2.0"
 /// }
 /// ```
 #[derive(Debug, Clone, Deserialize)]
 pub struct VersionManifest {
-    /// The latest available semantic version (e.g., "0.3.0-alpha.11").
+    /// The latest available semantic version (e.g., "/").
     pub version: String,
     /// The build number (Unix timestamp) of the latest release.
     /// Used for detecting rebuilds of the same version.
@@ -98,6 +98,7 @@ pub enum UpdateStatus {
 ///
 /// Returns the update status indicating whether an update is available
 /// and what type of update it is.
+#[must_use]
 pub fn check_update_status(manifest: &VersionManifest) -> UpdateStatus {
     let current_version = CURRENT_VERSION;
     let current_build: u64 = CURRENT_BUILD_NUMBER.parse().unwrap_or(0);
@@ -143,6 +144,35 @@ pub fn check_update_status(manifest: &VersionManifest) -> UpdateStatus {
     }
 }
 
+/// Returns `true` if `url` is safe to hand to the shell or a browser.
+///
+/// The manifest is fetched over the network, so its URLs are untrusted. Only
+/// `https://` URLs without whitespace, control characters, quotes or `^<>|`
+/// are accepted. This stops `file:`, `ms-msdt:` and similar handlers, local
+/// executable paths, and `cmd.exe` metacharacter injection.
+#[must_use]
+pub fn is_safe_download_url(url: &str) -> bool {
+    const MAX_LEN: usize = 2048;
+    if url.len() > MAX_LEN || url.len() < "https://x".len() {
+        return false;
+    }
+    let Some(rest) = url
+        .get(..8)
+        .filter(|p| p.eq_ignore_ascii_case("https://"))
+        .map(|_| &url[8..])
+    else {
+        return false;
+    };
+    let host_ok = rest
+        .split(['/', '?', '#'])
+        .next()
+        .is_some_and(|h| !h.is_empty() && !h.contains('@'));
+    host_ok
+        && url
+            .chars()
+            .all(|c| c.is_ascii_graphic() && !matches!(c, '"' | '\'' | '^' | '<' | '>' | '|' | '`' | '\\'))
+}
+
 /// Compare two semantic version strings.
 ///
 /// Supports the Cargo/SemVer format: `MAJOR.MINOR.PATCH[-PRERELEASE]`
@@ -150,6 +180,7 @@ pub fn check_update_status(manifest: &VersionManifest) -> UpdateStatus {
 ///
 /// A version without a pre-release suffix is considered newer than the same
 /// version with a pre-release suffix (e.g., `0.3.0` > `0.3.0-alpha.1`).
+#[must_use]
 pub fn compare_versions(a: &str, b: &str) -> std::cmp::Ordering {
     let (a_parts, a_pre) = parse_version(a);
     let (b_parts, b_pre) = parse_version(b);
@@ -251,6 +282,22 @@ fn prerelease_type_order(type_name: &str) -> u32 {
 // the doc-comment examples above this module, never these tests.
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_is_safe_download_url() {
+        assert!(is_safe_download_url("https://github.com/cyberblob/SpamBayes_Rust/releases/latest"));
+        assert!(is_safe_download_url("HTTPS://example.com/a?b=1&c=2"));
+        assert!(!is_safe_download_url("http://example.com/a"));
+        assert!(!is_safe_download_url("file:///C:/Windows/System32/calc.exe"));
+        assert!(!is_safe_download_url("C:\\Windows\\System32\\calc.exe"));
+        assert!(!is_safe_download_url("ms-msdt:/id PCWDiagnostic"));
+        assert!(!is_safe_download_url("https://example.com/a b"));
+        assert!(!is_safe_download_url("https://example.com/\"&calc"));
+        assert!(!is_safe_download_url("https://user@evil.com/"));
+        assert!(!is_safe_download_url("https:///path"));
+        assert!(!is_safe_download_url(""));
+        assert!(!is_safe_download_url("https://"));
+    }
 
     #[test]
     fn test_compare_versions_basic() {

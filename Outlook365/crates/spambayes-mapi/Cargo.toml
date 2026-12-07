@@ -6,10 +6,8 @@ license.workspace = true
 description = "MAPI abstraction layer for Outlook message store access"
 
 [dependencies]
-spambayes-core = { path = "../spambayes-core" }
 thiserror = { workspace = true }
 log = { workspace = true }
-windows = { workspace = true }
 
 [dev-dependencies]
 proptest = { workspace = true }

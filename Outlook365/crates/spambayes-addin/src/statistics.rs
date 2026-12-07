@@ -61,6 +61,10 @@ pub struct LifetimeStats {
     /// Lifetime count of spam messages deleted by auto-cleanup.
     #[serde(default)]
     pub spam_cleaned_up: u64,
+    /// Lifetime count of spam training messages rejected by the
+    /// training-poisoning defense (lenient and strict modes only).
+    #[serde(default)]
+    pub roni_rejected: u64,
 }
 
 // ─── Stats File ──────────────────────────────────────────────────────────────
@@ -114,6 +118,7 @@ impl StatisticsManager {
     /// If the file does not exist yet, it is created immediately with zeros
     /// so that external tools (e.g., the Manager GUI) always have a valid file
     /// to read.
+    #[must_use]
     pub fn new(data_directory: &Path, save_interval: u32) -> Self {
         let file_path = data_directory.join("spambayes_stats.json");
 
@@ -179,7 +184,7 @@ impl StatisticsManager {
             let mut inner = match self.inner.lock() {
                 Ok(guard) => guard,
                 Err(e) => {
-                    eprintln!("Error: statistics lock poisoned in on_classified: {}", e);
+                    eprintln!("Error: statistics lock poisoned in on_classified: {e}");
                     return;
                 }
             };
@@ -222,7 +227,7 @@ impl StatisticsManager {
         let mut inner = match self.inner.lock() {
             Ok(guard) => guard,
             Err(e) => {
-                eprintln!("Error: statistics lock poisoned in on_trained: {}", e);
+                eprintln!("Error: statistics lock poisoned in on_trained: {e}");
                 return;
             }
         };
@@ -236,6 +241,23 @@ impl StatisticsManager {
         }
     }
 
+    /// Record a spam training message rejected by the training-poisoning
+    /// defense. Only called in lenient and strict mode.
+    pub fn on_roni_rejected(&self) {
+        let mut inner = match self.inner.lock() {
+            Ok(guard) => guard,
+            Err(e) => {
+                eprintln!("Error: statistics lock poisoned in on_roni_rejected: {e}");
+                return;
+            }
+        };
+        inner.lifetime.roni_rejected += 1;
+        inner.dirty_count += 1;
+        if inner.dirty_count >= inner.save_interval {
+            Self::save_inner(&mut inner);
+        }
+    }
+
     /// Record messages deleted by spam auto-cleanup and save.
     pub fn on_cleanup(&self, deleted: u32) {
         if deleted == 0 {
@@ -244,7 +266,7 @@ impl StatisticsManager {
         let mut inner = match self.inner.lock() {
             Ok(guard) => guard,
             Err(e) => {
-                eprintln!("Error: statistics lock poisoned in on_cleanup: {}", e);
+                eprintln!("Error: statistics lock poisoned in on_cleanup: {e}");
                 return;
             }
         };
@@ -260,7 +282,7 @@ impl StatisticsManager {
         let mut inner = match self.inner.lock() {
             Ok(guard) => guard,
             Err(e) => {
-                eprintln!("Error: statistics lock poisoned in on_untrained: {}", e);
+                eprintln!("Error: statistics lock poisoned in on_untrained: {e}");
                 return;
             }
         };
@@ -290,7 +312,7 @@ impl StatisticsManager {
         let mut inner = match self.inner.lock() {
             Ok(guard) => guard,
             Err(e) => {
-                eprintln!("Error: statistics lock poisoned in on_correction: {}", e);
+                eprintln!("Error: statistics lock poisoned in on_correction: {e}");
                 return;
             }
         };
@@ -325,11 +347,12 @@ impl StatisticsManager {
     }
 
     /// Get a snapshot of the current session statistics.
+    #[must_use]
     pub fn session_stats(&self) -> SessionStats {
         let inner = match self.inner.lock() {
             Ok(guard) => guard,
             Err(e) => {
-                eprintln!("Error: statistics lock poisoned in session_stats: {}", e);
+                eprintln!("Error: statistics lock poisoned in session_stats: {e}");
                 return SessionStats::default();
             }
         };
@@ -337,11 +360,12 @@ impl StatisticsManager {
     }
 
     /// Get a snapshot of the current lifetime statistics.
+    #[must_use]
     pub fn lifetime_stats(&self) -> LifetimeStats {
         let inner = match self.inner.lock() {
             Ok(guard) => guard,
             Err(e) => {
-                eprintln!("Error: statistics lock poisoned in lifetime_stats: {}", e);
+                eprintln!("Error: statistics lock poisoned in lifetime_stats: {e}");
                 return LifetimeStats::default();
             }
         };
@@ -353,7 +377,7 @@ impl StatisticsManager {
         let mut inner = match self.inner.lock() {
             Ok(guard) => guard,
             Err(e) => {
-                eprintln!("Error: statistics lock poisoned in reset_lifetime: {}", e);
+                eprintln!("Error: statistics lock poisoned in reset_lifetime: {e}");
                 return;
             }
         };
@@ -366,7 +390,7 @@ impl StatisticsManager {
         let mut inner = match self.inner.lock() {
             Ok(guard) => guard,
             Err(e) => {
-                eprintln!("Error: statistics lock poisoned in reset_session: {}", e);
+                eprintln!("Error: statistics lock poisoned in reset_session: {e}");
                 return;
             }
         };
@@ -378,7 +402,7 @@ impl StatisticsManager {
         let mut inner = match self.inner.lock() {
             Ok(guard) => guard,
             Err(e) => {
-                eprintln!("Error: statistics lock poisoned in save: {}", e);
+                eprintln!("Error: statistics lock poisoned in save: {e}");
                 return;
             }
         };
@@ -407,7 +431,7 @@ impl StatisticsManager {
         let json = match serde_json::to_string_pretty(&stats_file) {
             Ok(j) => j,
             Err(e) => {
-                eprintln!("Warning: failed to serialize statistics: {}", e);
+                eprintln!("Warning: failed to serialize statistics: {e}");
                 return;
             }
         };
@@ -482,7 +506,7 @@ impl StatisticsManager {
         #[cfg(windows)]
         {
             // ERROR_SHARING_VIOLATION = 32, ERROR_LOCK_VIOLATION = 33
-            matches!(err.raw_os_error(), Some(32) | Some(33))
+            matches!(err.raw_os_error(), Some(32 | 33))
         }
         #[cfg(not(windows))]
         {
@@ -561,6 +585,39 @@ mod tests {
         let session = mgr.session_stats();
         assert_eq!(session.ham_classified, 0);
         assert_eq!(session.spam_classified, 0);
+    }
+
+    /// Validates: Requirements 8.3, 8.5
+    /// An old stats file without `roni_rejected` loads with 0.
+    #[test]
+    fn test_old_stats_file_loads_roni_rejected_as_zero() {
+        let dir = TempDir::new().expect("failed to create temp dir");
+        let json = r#"{"version": 1, "lifetime": {
+            "total_ham_trained": 7, "total_spam_trained": 1,
+            "total_ham_classified": 0, "total_unsure_classified": 0,
+            "total_spam_classified": 0}}"#;
+        fs::write(dir.path().join("spambayes_stats.json"), json).unwrap();
+
+        let mgr = StatisticsManager::new(dir.path(), 10);
+        let lifetime = mgr.lifetime_stats();
+        assert_eq!(lifetime.total_ham_trained, 7);
+        assert_eq!(lifetime.roni_rejected, 0);
+    }
+
+    /// Validates: Requirements 8.3
+    /// on_roni_rejected increments the counter and it persists across reload.
+    #[test]
+    fn test_on_roni_rejected_increments_and_persists() {
+        let dir = TempDir::new().expect("failed to create temp dir");
+        let mgr = StatisticsManager::new(dir.path(), 100);
+        assert_eq!(mgr.lifetime_stats().roni_rejected, 0);
+        mgr.on_roni_rejected();
+        mgr.on_roni_rejected();
+        assert_eq!(mgr.lifetime_stats().roni_rejected, 2);
+        mgr.save();
+
+        let reloaded = StatisticsManager::new(dir.path(), 100);
+        assert_eq!(reloaded.lifetime_stats().roni_rejected, 2);
     }
 
     /// Validates: Requirements 2.5, 2.7

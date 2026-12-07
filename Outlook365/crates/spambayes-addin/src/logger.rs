@@ -216,7 +216,6 @@ fn days_to_date(days_since_epoch: u64) -> (u64, u64, u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Read;
 
     // ─── days_to_date Tests ──────────────────────────────────────────────
 

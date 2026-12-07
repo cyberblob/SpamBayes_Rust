@@ -82,8 +82,7 @@ pub fn export_folder_tree(
         };
         let root_entry_id = ops
             .get_root_folder()
-            .map(|r| hex_encode(&r.entry_id))
-            .unwrap_or_default();
+            .map_or_default(|r| hex_encode(&r.entry_id));
 
         folder_count += 1 + count_nodes(&children);
         out.push(json!({

@@ -166,7 +166,7 @@ impl RibbonExtensibility {
         let data_dir = std::env::var("LOCALAPPDATA").unwrap_or_default();
         let debug_path = format!("{data_dir}\\SpamBayes\\addin_debug.log");
         let _ = std::fs::OpenOptions::new().create(true).append(true).open(&debug_path)
-            .and_then(|mut f| { use std::io::Write; writeln!(f, "Ribbon.Invoke: dispid={}", disp_id) });
+            .and_then(|mut f| { use std::io::Write; writeln!(f, "Ribbon.Invoke: dispid={disp_id}") });
 
         match disp_id {
             101 => {
@@ -207,18 +207,18 @@ impl RibbonExtensibility {
                     let dp = &*(_params as *const DISPPARAMS);
                     if dp.c_args > 0 && !dp.rgvarg.is_null() {
                         let var_ptr = dp.rgvarg as *const u8;
-                        let vt = *(var_ptr as *const u16);
+                        let vt = *var_ptr.cast::<u16>();
                         if vt == 9 || vt == 13 { // VT_DISPATCH or VT_UNKNOWN
-                            let ribbon_ptr = *(var_ptr.add(8) as *const *mut c_void);
+                            let ribbon_ptr = *var_ptr.add(8).cast::<*mut c_void>();
                             if !ribbon_ptr.is_null() {
                                 // AddRef on the ribbon UI
                                 let vtbl_ptr = *(ribbon_ptr as *const *const usize);
                                 let addref_fn: unsafe extern "system" fn(*mut c_void) -> u32 =
                                     std::mem::transmute(*vtbl_ptr.add(1));
                                 addref_fn(ribbon_ptr);
-                                crate::addin_core::GLOBAL_RIBBON_UI = ribbon_ptr;
+                                crate::addin_core::GLOBAL_RIBBON_UI.store(ribbon_ptr, std::sync::atomic::Ordering::SeqCst);
                                 let _ = std::fs::OpenOptions::new().create(true).append(true).open(&debug_path)
-                                    .and_then(|mut f| { use std::io::Write; writeln!(f, "Ribbon_OnLoad: stored IRibbonUI={:?}", ribbon_ptr) });
+                                    .and_then(|mut f| { use std::io::Write; writeln!(f, "Ribbon_OnLoad: stored IRibbonUI={ribbon_ptr:?}") });
                             }
                         }
                     }
@@ -228,12 +228,12 @@ impl RibbonExtensibility {
             105 | 106 => {
                 // GetSpamEnabled / GetNotSpamEnabled -> return True
                 if !p_result.is_null() {
-                    let var_ptr = p_result as *mut u8;
-                    *(var_ptr as *mut u16) = 11; // VT_BOOL
-                    *(var_ptr.add(2) as *mut u16) = 0;
-                    *(var_ptr.add(4) as *mut u16) = 0;
-                    *(var_ptr.add(6) as *mut u16) = 0;
-                    *(var_ptr.add(8) as *mut i16) = -1; // VARIANT_TRUE
+                    let var_ptr = p_result.cast::<u8>();
+                    *var_ptr.cast::<u16>() = 11; // VT_BOOL
+                    *var_ptr.add(2).cast::<u16>() = 0;
+                    *var_ptr.add(4).cast::<u16>() = 0;
+                    *var_ptr.add(6).cast::<u16>() = 0;
+                    *var_ptr.add(8).cast::<i16>() = -1; // VARIANT_TRUE
                 }
                 S_OK
             }
@@ -241,12 +241,12 @@ impl RibbonExtensibility {
                 // GetNotSpamVisible -> check if in spam/unsure folder
                 let visible = crate::addin_core::AddinCore::is_in_spam_or_unsure_folder();
                 if !p_result.is_null() {
-                    let var_ptr = p_result as *mut u8;
-                    *(var_ptr as *mut u16) = 11; // VT_BOOL
-                    *(var_ptr.add(2) as *mut u16) = 0;
-                    *(var_ptr.add(4) as *mut u16) = 0;
-                    *(var_ptr.add(6) as *mut u16) = 0;
-                    *(var_ptr.add(8) as *mut i16) = if visible { -1 } else { 0 };
+                    let var_ptr = p_result.cast::<u8>();
+                    *var_ptr.cast::<u16>() = 11; // VT_BOOL
+                    *var_ptr.add(2).cast::<u16>() = 0;
+                    *var_ptr.add(4).cast::<u16>() = 0;
+                    *var_ptr.add(6).cast::<u16>() = 0;
+                    *var_ptr.add(8).cast::<i16>() = if visible { -1 } else { 0 };
                 }
                 S_OK
             }
@@ -254,12 +254,12 @@ impl RibbonExtensibility {
                 // GetSpamVisible -> visible when NOT in spam folder
                 let in_spam = crate::addin_core::AddinCore::is_in_spam_folder_only();
                 if !p_result.is_null() {
-                    let var_ptr = p_result as *mut u8;
-                    *(var_ptr as *mut u16) = 11; // VT_BOOL
-                    *(var_ptr.add(2) as *mut u16) = 0;
-                    *(var_ptr.add(4) as *mut u16) = 0;
-                    *(var_ptr.add(6) as *mut u16) = 0;
-                    *(var_ptr.add(8) as *mut i16) = if !in_spam { -1 } else { 0 };
+                    let var_ptr = p_result.cast::<u8>();
+                    *var_ptr.cast::<u16>() = 11; // VT_BOOL
+                    *var_ptr.add(2).cast::<u16>() = 0;
+                    *var_ptr.add(4).cast::<u16>() = 0;
+                    *var_ptr.add(6).cast::<u16>() = 0;
+                    *var_ptr.add(8).cast::<i16>() = if in_spam { 0 } else { -1 };
                 }
                 S_OK
             }
@@ -267,7 +267,7 @@ impl RibbonExtensibility {
                 // LoadImage callback: receives image ID string, returns IPictureDisp
                 let image_id = Self::extract_first_bstr_param(_params);
                 let _ = std::fs::OpenOptions::new().append(true).open(&debug_path)
-                    .and_then(|mut f| { use std::io::Write; writeln!(f, "RIBBON: LoadImage called with id={:?}", image_id) });
+                    .and_then(|mut f| { use std::io::Write; writeln!(f, "RIBBON: LoadImage called with id={image_id:?}") });
 
                 if let Some(id) = image_id {
                     let filename = match id.as_str() {
@@ -275,7 +275,7 @@ impl RibbonExtensibility {
                         "recover_ham" => "recover_ham.bmp",
                         _ => {
                             let _ = std::fs::OpenOptions::new().append(true).open(&debug_path)
-                                .and_then(|mut f| { use std::io::Write; writeln!(f, "RIBBON: LoadImage unknown id: {}", id) });
+                                .and_then(|mut f| { use std::io::Write; writeln!(f, "RIBBON: LoadImage unknown id: {id}") });
                             return S_OK;
                         }
                     };
@@ -283,7 +283,7 @@ impl RibbonExtensibility {
                     // Find the images directory relative to the DLL location
                     let image_path = Self::find_image_path(filename);
                     let _ = std::fs::OpenOptions::new().append(true).open(&debug_path)
-                        .and_then(|mut f| { use std::io::Write; writeln!(f, "RIBBON: LoadImage path={:?}", image_path) });
+                        .and_then(|mut f| { use std::io::Write; writeln!(f, "RIBBON: LoadImage path={image_path:?}") });
 
                     if let Some(path) = image_path {
                         let picture = Self::load_picture_from_bmp(&path);
@@ -293,13 +293,13 @@ impl RibbonExtensibility {
                         if let Some(pdisp) = picture {
                             // Return as VT_DISPATCH (vt=9) in the VARIANT result
                             if !p_result.is_null() {
-                                let var_ptr = p_result as *mut u8;
+                                let var_ptr = p_result.cast::<u8>();
                                 // Clear the VARIANT first
                                 std::ptr::write_bytes(var_ptr, 0, 16);
                                 // VT_DISPATCH = 9
-                                *(var_ptr as *mut u16) = 9;
+                                *var_ptr.cast::<u16>() = 9;
                                 // punkVal/pdispVal is at offset 8 in VARIANT
-                                *(var_ptr.add(8) as *mut *mut c_void) = pdisp;
+                                *var_ptr.add(8).cast::<*mut c_void>() = pdisp;
                             }
                         }
                     }
@@ -322,7 +322,7 @@ impl RibbonExtensibility {
                         "unknown panic".to_string()
                     };
                     let _ = std::fs::OpenOptions::new().append(true).open(&debug_path)
-                        .and_then(|mut f| { use std::io::Write; writeln!(f, "RIBBON: OnShowCluesClick PANIC: {}", msg) });
+                        .and_then(|mut f| { use std::io::Write; writeln!(f, "RIBBON: OnShowCluesClick PANIC: {msg}") });
                 }
                 S_OK
             }
@@ -330,12 +330,12 @@ impl RibbonExtensibility {
                 // GetShowCluesEnabled — enabled when classifier is loaded
                 let enabled = crate::addin_core::AddinCore::is_classifier_loaded();
                 if !p_result.is_null() {
-                    let var_ptr = p_result as *mut u8;
-                    *(var_ptr as *mut u16) = 11; // VT_BOOL
-                    *(var_ptr.add(2) as *mut u16) = 0;
-                    *(var_ptr.add(4) as *mut u16) = 0;
-                    *(var_ptr.add(6) as *mut u16) = 0;
-                    *(var_ptr.add(8) as *mut i16) = if enabled { -1 } else { 0 };
+                    let var_ptr = p_result.cast::<u8>();
+                    *var_ptr.cast::<u16>() = 11; // VT_BOOL
+                    *var_ptr.add(2).cast::<u16>() = 0;
+                    *var_ptr.add(4).cast::<u16>() = 0;
+                    *var_ptr.add(6).cast::<u16>() = 0;
+                    *var_ptr.add(8).cast::<i16>() = if enabled { -1 } else { 0 };
                 }
                 S_OK
             }
@@ -368,11 +368,11 @@ impl RibbonExtensibility {
 
         // Args are in reverse order; for a single arg, it's at index 0
         let variant_ptr = dp.rgvarg as *const u8;
-        let vt = *(variant_ptr as *const u16);
+        let vt = *variant_ptr.cast::<u16>();
 
         if vt == 8 {
             // VT_BSTR: BSTR pointer is at offset 8
-            let bstr_ptr = *(variant_ptr.add(8) as *const *const u16);
+            let bstr_ptr = *variant_ptr.add(8).cast::<*const u16>();
             if bstr_ptr.is_null() { return None; }
             // BSTR: length prefix at bstr_ptr - 2 (in bytes), string starts at bstr_ptr
             let mut len = 0usize;
@@ -462,8 +462,8 @@ impl RibbonExtensibility {
             std::ptr::null_mut(),
             0,
             0,
-            &iid_idispatch,
-            &mut ppic,
+            &raw const iid_idispatch,
+            &raw mut ppic,
         );
 
         if hr.0 == 0 && !ppic.is_null() {

@@ -16,7 +16,6 @@
 //!   a download URL. The actual update is performed by the installer.
 //! - Build number comparison catches hotfix rebuilds of the same version.
 
-use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -49,10 +48,6 @@ pub struct UpdateChecker {
     /// The latest available version seen in the most recent check. Set during
     /// `check_for_update` and written to `latest_known_version` by `save_state`.
     latest_available_version: String,
-    /// The data directory for persisting update state.
-    data_dir: std::path::PathBuf,
-    /// Profile name for config persistence.
-    profile_name: String,
     /// Logger reference for diagnostic output.
     logger: Option<Arc<Logger>>,
 }
@@ -84,10 +79,9 @@ pub enum UpdateCheckResult {
 
 impl UpdateChecker {
     /// Create a new `UpdateChecker` from the current application config.
+    #[must_use]
     pub fn new(
         config: &AppConfig,
-        data_dir: &Path,
-        profile_name: &str,
         logger: Option<Arc<Logger>>,
     ) -> Self {
         Self {
@@ -97,8 +91,6 @@ impl UpdateChecker {
             already_notified: config.update.update_notified,
             notified_version: config.update.latest_known_version.clone(),
             latest_available_version: config.update.latest_known_version.clone(),
-            data_dir: data_dir.to_path_buf(),
-            profile_name: profile_name.to_string(),
             logger,
         }
     }
@@ -106,6 +98,7 @@ impl UpdateChecker {
     /// Check if an update check is due based on the configured interval.
     ///
     /// Returns `true` if enough time has elapsed since the last check.
+    #[must_use]
     pub fn is_check_due(&self) -> bool {
         let now = current_unix_timestamp();
         now.saturating_sub(self.last_check_timestamp) >= self.check_interval_secs
@@ -229,12 +222,16 @@ impl UpdateChecker {
     }
 
     /// Returns `true` if the user has already been notified about the current update.
+    #[must_use]
     pub fn was_notified(&self) -> bool {
         self.already_notified
     }
 
     /// Fetch the version manifest from the configured URL.
     fn fetch_manifest(&self) -> Result<VersionManifest, String> {
+        if !version_manifest::is_safe_download_url(&self.update_url) {
+            return Err("update URL must be a plain https:// URL".to_string());
+        }
         let response = ureq::get(&self.update_url)
             .timeout(std::time::Duration::from_secs(15))
             .call()
@@ -298,6 +295,7 @@ fn release_notification_slot() {
 ///
 /// Returns `true` if the user clicked "Yes" (wants to open the download page).
 #[cfg(target_os = "windows")]
+#[must_use]
 pub fn show_update_notification(
     current_version: &str,
     latest_version: &str,
@@ -357,6 +355,7 @@ pub fn show_update_notification(
 
 /// Display a build-update notification (same version, newer build).
 #[cfg(target_os = "windows")]
+#[must_use]
 pub fn show_build_update_notification(
     version: &str,
     current_build: u64,
@@ -409,6 +408,12 @@ pub fn show_build_update_notification(
 fn open_url(url: &str) {
     use windows::Win32::UI::Shell::ShellExecuteW;
     use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    // The URL comes from a remote manifest; never pass anything but a plain
+    // https URL to ShellExecute (it would also run local files or handlers).
+    if !version_manifest::is_safe_download_url(url) {
+        return;
+    }
 
     let operation: Vec<u16> = "open".encode_utf16().chain(std::iter::once(0)).collect();
     let url_wide: Vec<u16> = url.encode_utf16().chain(std::iter::once(0)).collect();
@@ -467,8 +472,7 @@ mod tests {
     #[test]
     fn test_is_check_due_first_time() {
         let config = AppConfig::default();
-        let dir = std::path::PathBuf::from(".");
-        let checker = UpdateChecker::new(&config, &dir, "default", None);
+        let checker = UpdateChecker::new(&config, None);
         // last_check_timestamp is 0, so check should always be due.
         assert!(checker.is_check_due());
     }
@@ -480,8 +484,7 @@ mod tests {
         config.update.last_check_timestamp = current_unix_timestamp();
         config.update.check_interval = spambayes_config::UpdateCheckInterval::Weekly;
 
-        let dir = std::path::PathBuf::from(".");
-        let checker = UpdateChecker::new(&config, &dir, "default", None);
+        let checker = UpdateChecker::new(&config, None);
         // Should NOT be due — we just checked.
         assert!(!checker.is_check_due());
     }
@@ -494,16 +497,14 @@ mod tests {
         config.update.last_check_timestamp = now.saturating_sub(8 * 24 * 3600);
         config.update.check_interval = spambayes_config::UpdateCheckInterval::Weekly;
 
-        let dir = std::path::PathBuf::from(".");
-        let checker = UpdateChecker::new(&config, &dir, "default", None);
+        let checker = UpdateChecker::new(&config, None);
         assert!(checker.is_check_due());
     }
 
     #[test]
     fn test_save_state_updates_config() {
         let mut config = AppConfig::default();
-        let dir = std::path::PathBuf::from(".");
-        let mut checker = UpdateChecker::new(&config, &dir, "default", None);
+        let mut checker = UpdateChecker::new(&config, None);
 
         checker.last_check_timestamp = 12345;
         checker.mark_notified();
@@ -516,8 +517,7 @@ mod tests {
     #[test]
     fn test_mark_notified_records_version() {
         let config = AppConfig::default();
-        let dir = std::path::PathBuf::from(".");
-        let mut checker = UpdateChecker::new(&config, &dir, "default", None);
+        let mut checker = UpdateChecker::new(&config, None);
 
         // Simulate a check that found version 0.3.0-alpha.6.
         checker.latest_available_version = "0.3.0-alpha.6".to_string();
@@ -541,8 +541,7 @@ mod tests {
         config.update.update_notified = true;
         config.update.latest_known_version = "0.3.0-alpha.6".to_string();
 
-        let dir = std::path::PathBuf::from(".");
-        let checker = UpdateChecker::new(&config, &dir, "default", None);
+        let checker = UpdateChecker::new(&config, None);
 
         // The checker should consider the user already notified for alpha.6.
         assert!(checker.was_notified());

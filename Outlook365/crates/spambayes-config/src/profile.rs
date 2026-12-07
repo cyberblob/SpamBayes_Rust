@@ -24,6 +24,7 @@ const INVALID_FILENAME_CHARS: &[char] = &['\\', '/', ':', '*', '?', '"', '<', '>
 /// assert_eq!(sanitize_profile_name("Has:Special*Chars"), "has_special_chars");
 /// assert_eq!(sanitize_profile_name("***"), "default");
 /// ```
+#[must_use]
 pub fn sanitize_profile_name(name: &str) -> String {
     let trimmed = name.trim();
 
@@ -76,6 +77,7 @@ pub fn sanitize_profile_name(name: &str) -> String {
 /// // Uses the override path directly
 /// let dir = resolve_data_directory("My Profile", Some(r"C:\Custom\Path"));
 /// ```
+#[must_use]
 pub fn resolve_data_directory(profile_name: &str, data_directory_override: Option<&str>) -> PathBuf {
     let _ = profile_name; // Profile name no longer used for subdirectory
     let path = match data_directory_override {

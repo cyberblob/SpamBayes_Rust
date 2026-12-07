@@ -20,6 +20,7 @@
 
 pub mod chi2;
 pub mod classifier;
+pub mod roni;
 pub mod tokenizer;
 pub mod word_info;
 

@@ -19,11 +19,17 @@
 //!
 //! # Validates: Requirements 9.1, 9.2, 9.3, 9.4, 9.7, 9.8, 9.9, 9.10
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
-use spambayes_config::{FolderId, TrainingConfig};
+use spambayes_config::{FolderId, RoniMode, TrainingConfig};
 use spambayes_core::classifier::Classifier;
+use spambayes_core::roni::{
+    RejectReason, RoniConfig, RoniEvaluator, RoniLevel, RoniThresholds, RoniVerdict, SamplePool,
+    TokenGuard, XorShift64,
+};
 use spambayes_core::tokenizer::Tokenizer;
 use spambayes_core::{Classification, ClassifierError};
 use spambayes_mapi::MsgStoreError;
@@ -65,6 +71,115 @@ pub enum TrainError {
     /// Failed to extract message content for training.
     #[error("failed to extract message content: {0}")]
     ContentExtraction(String),
+
+    /// The training-poisoning defense refused to learn this message as spam.
+    /// Neither the classifier nor the message database was changed.
+    #[error("rejected by training-poisoning defense: {0}")]
+    RejectedByRoni(RejectReason),
+
+    /// Strict mode skipped an untrained message that this add-in itself
+    /// classified as spam, so the filter does not learn from its own output.
+    /// Neither the classifier nor the message database was changed.
+    #[error("skipped: message was filtered as spam by SpamBayes")]
+    SkippedSelfFiltered,
+}
+
+// ─── TrainingOrigin ──────────────────────────────────────────────────────────
+
+/// Where a training request comes from.
+///
+/// Only [`TrainingOrigin::Automatic`] requests (batch runs over folders) can be
+/// skipped by the strict-mode self-filtered check. A user action is never
+/// skipped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrainingOrigin {
+    /// The user asked for this message to be learned (Spam button, manual move).
+    Explicit,
+    /// A batch or other automatic run picked the message up from a folder.
+    Automatic,
+}
+
+// ─── RoniState ───────────────────────────────────────────────────────────────
+
+/// Runtime state of the training-poisoning defense (lenient or strict).
+///
+/// Absent from the engine when the mode is `disabled`.
+#[derive(Clone)]
+pub struct RoniState {
+    /// Active strictness level.
+    pub level: RoniLevel,
+    /// Limits for `level`.
+    pub cfg: RoniConfig,
+    /// Recently trained token sets used by the RONI evaluation.
+    pub pool: Arc<Mutex<SamplePool>>,
+    /// Where the pool is persisted (wired up by the add-in; `None` in tests).
+    pub pool_path: Option<PathBuf>,
+    /// Messages added to the pool since the last save.
+    unsaved: Arc<AtomicU32>,
+    /// Set after the first failed save so the failure is reported once.
+    save_failed: Arc<AtomicBool>,
+}
+
+/// The pool is written to disk after this many accepted messages (and after
+/// every batch run), so a crash loses at most this many pool entries.
+pub const RONI_POOL_SAVE_INTERVAL: u32 = 25;
+
+impl RoniState {
+    /// State for `level` with an empty pool and no persistence path.
+    #[must_use]
+    pub fn new(level: RoniLevel) -> Self {
+        Self::with_pool(level, SamplePool::new(), None)
+    }
+
+    /// State for `level` with an existing pool.
+    #[must_use]
+    pub fn with_pool(level: RoniLevel, pool: SamplePool, pool_path: Option<PathBuf>) -> Self {
+        Self {
+            level,
+            cfg: RoniConfig::for_level(level),
+            pool: Arc::new(Mutex::new(pool)),
+            pool_path,
+            unsaved: Arc::new(AtomicU32::new(0)),
+            save_failed: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// Add an accepted message to the pool and save every
+    /// [`RONI_POOL_SAVE_INTERVAL`] additions when a path is set.
+    fn add_to_pool(&self, unique: HashSet<Vec<u8>>, is_spam: bool) {
+        {
+            let mut pool = self.pool.lock().unwrap_or_else(PoisonError::into_inner);
+            pool.add(unique.into_iter().collect(), is_spam);
+        }
+        if self.pool_path.is_some()
+            && self.unsaved.fetch_add(1, Ordering::Relaxed) + 1 >= RONI_POOL_SAVE_INTERVAL
+        {
+            self.save();
+        }
+    }
+
+    /// Write the pool to `pool_path` (no-op without a path). A failure is
+    /// reported once and never interrupts training.
+    fn save(&self) {
+        let Some(path) = &self.pool_path else { return };
+        self.unsaved.store(0, Ordering::Relaxed);
+        let pool = self.pool.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Err(e) = spambayes_storage::roni_pool::save_pool(path, &pool) {
+            if !self.save_failed.swap(true, Ordering::Relaxed) {
+                log::warn!("could not save RONI pool {}: {e}", path.display());
+            }
+        }
+    }
+}
+
+/// Seed for the evaluator's sample selection: clock mixed with the message key.
+fn roni_seed(search_key: &[u8]) -> u64 {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos() as u64);
+    search_key
+        .iter()
+        .fold(nanos, |h, b| h.rotate_left(5) ^ u64::from(*b))
 }
 
 // ─── TrainResult ─────────────────────────────────────────────────────────────
@@ -78,6 +193,12 @@ pub struct TrainResult {
     pub new_entries: u32,
     /// Number of messages that failed to process.
     pub errors: u32,
+    /// Number of spam messages rejected by the training-poisoning defense.
+    /// Counted separately from `errors`; the classifier was not changed.
+    pub rejected_roni: u32,
+    /// Number of messages skipped because the add-in itself filtered them
+    /// as spam (strict mode). Counted separately from `errors`.
+    pub skipped_self_filtered: u32,
 }
 
 impl TrainResult {
@@ -87,6 +208,8 @@ impl TrainResult {
             total_processed: 0,
             new_entries: 0,
             errors: 0,
+            rejected_roni: 0,
+            skipped_self_filtered: 0,
         }
     }
 }
@@ -120,6 +243,26 @@ pub trait TrainableMessage {
 
     /// Get a human-readable identifier for logging (e.g., subject or entry ID).
     fn get_display_id(&self) -> String;
+}
+
+/// A message whose content has already been read, used for live
+/// incremental training from Outlook events.
+struct RawTrainableMessage {
+    key: Vec<u8>,
+    raw: Vec<u8>,
+    display: String,
+}
+
+impl TrainableMessage for RawTrainableMessage {
+    fn get_raw_content(&self) -> Result<Vec<u8>, MsgStoreError> {
+        Ok(self.raw.clone())
+    }
+    fn get_search_key(&self) -> &[u8] {
+        &self.key
+    }
+    fn get_display_id(&self) -> String {
+        self.display.clone()
+    }
 }
 
 // ─── TrainingFolderProvider Trait ────────────────────────────────────────────
@@ -158,7 +301,6 @@ pub struct TrainingEngine {
     /// The Bayesian classifier to train.
     classifier: Arc<Mutex<Classifier>>,
     /// Persistence backend for classifier token data.
-    #[allow(dead_code)]
     storage: Arc<Mutex<Box<dyn StorageBackend>>>,
     /// Per-message metadata database.
     message_db: Arc<Mutex<Box<dyn MessageDatabase>>>,
@@ -168,6 +310,11 @@ pub struct TrainingEngine {
     logger: Arc<Logger>,
     /// Optional statistics observer for training tracking.
     statistics: Option<StatisticsManager>,
+    /// Training-poisoning defense state; `None` means disabled.
+    roni: RwLock<Option<RoniState>>,
+    /// Last mode passed to [`TrainingEngine::configure_roni`], so a mode is
+    /// logged only when first loaded or changed.
+    roni_mode_seen: Mutex<Option<RoniMode>>,
 }
 
 impl TrainingEngine {
@@ -186,6 +333,8 @@ impl TrainingEngine {
             tokenizer: Tokenizer::with_defaults(),
             logger,
             statistics,
+            roni: RwLock::new(None),
+            roni_mode_seen: Mutex::new(None),
         }
     }
 
@@ -205,10 +354,304 @@ impl TrainingEngine {
             tokenizer,
             logger,
             statistics,
+            roni: RwLock::new(None),
+            roni_mode_seen: Mutex::new(None),
         }
     }
 
+    /// Apply the configured defense mode and persist the pool at `pool_path`.
+    ///
+    /// Called at engine creation and on every config reload. A change takes
+    /// effect on the next training call. The pool file is read only when the
+    /// mode is lenient or strict and no pool is loaded yet; in `disabled`
+    /// mode the file is neither read nor written. One log line is written
+    /// when the mode is first applied or changes.
+    pub fn configure_roni(&self, mode: RoniMode, pool_path: &std::path::Path) {
+        let changed = {
+            let mut seen = self.roni_mode_seen.lock().unwrap_or_else(PoisonError::into_inner);
+            let changed = *seen != Some(mode);
+            *seen = Some(mode);
+            changed
+        };
+
+        if mode == RoniMode::Disabled {
+            // Flush entries added while the defense was on, then stop touching the file.
+            self.save_roni_pool();
+            self.set_roni_mode(mode);
+        } else if self.roni_snapshot().is_some() {
+            self.set_roni_mode(mode);
+        } else {
+            let level = if mode == RoniMode::Strict { RoniLevel::Strict } else { RoniLevel::Lenient };
+            let (pool, note) = spambayes_storage::roni_pool::load_pool(pool_path);
+            if let Some(note) = note {
+                self.logger.info("train", &format!("RONI pool: {note}; starting empty"));
+            }
+            self.set_roni_state(RoniState::with_pool(level, pool, Some(pool_path.to_path_buf())));
+        }
+
+        if changed {
+            self.logger.info("train", &format!("Training protection (RONI) mode: {mode:?}"));
+        }
+    }
+
+    fn set_roni_state(&self, state: RoniState) {
+        *self.roni.write().unwrap_or_else(PoisonError::into_inner) = Some(state);
+    }
+
+    /// Write the sample pool to disk if it has unsaved entries. No-op when
+    /// disabled or when no pool path is set. Called at the end of
+    /// [`Self::save_post_incremental`], which every batch run goes through.
+    pub fn save_roni_pool(&self) {
+        if let Some(roni) = self.roni_snapshot() {
+            if roni.unsaved.load(Ordering::Relaxed) > 0 {
+                roni.save();
+            }
+        }
+    }
+
+    /// Enable the training-poisoning defense with the given state.
+    ///
+    /// Builder-style so [`TrainingEngine::new`] keeps its signature.
+    #[must_use]
+    pub fn with_roni(self, state: RoniState) -> Self {
+        *self.roni.write().unwrap_or_else(PoisonError::into_inner) = Some(state);
+        self
+    }
+
+    /// Change the defense mode at runtime. Takes effect on the next call.
+    ///
+    /// `Disabled` removes the state. Otherwise the level and limits are
+    /// updated and an existing sample pool is kept.
+    pub fn set_roni_mode(&self, mode: RoniMode) {
+        let level = match mode {
+            RoniMode::Disabled => None,
+            RoniMode::Lenient => Some(RoniLevel::Lenient),
+            RoniMode::Strict => Some(RoniLevel::Strict),
+        };
+        let mut guard = self.roni.write().unwrap_or_else(PoisonError::into_inner);
+        *guard = match (level, guard.take()) {
+            (None, _) => None,
+            (Some(level), Some(old)) => Some(RoniState {
+                level,
+                cfg: RoniConfig::for_level(level),
+                pool: old.pool,
+                pool_path: old.pool_path,
+                unsaved: old.unsaved,
+                save_failed: old.save_failed,
+            }),
+            (Some(level), None) => Some(RoniState::new(level)),
+        };
+    }
+
+    /// Current defense state, or `None` when disabled.
+    fn roni_snapshot(&self) -> Option<RoniState> {
+        self.roni.read().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
     /// Train a single message as spam or ham.
+    ///
+    /// With the defense disabled, and for ham, this is exactly
+    /// [`Self::train_message_core`]. For spam in lenient or strict mode the
+    /// message first passes the token guards and the RONI impact check; a
+    /// failure returns [`TrainError::RejectedByRoni`] before the classifier or
+    /// message database is touched. A ham-to-spam retrain takes the same path.
+    ///
+    /// Known cost: in lenient/strict mode the message is tokenized once for
+    /// the checks and once inside the core path, because the core body is kept
+    /// unchanged. This does not apply when the mode is disabled.
+    ///
+    /// This is [`Self::train_message_with_origin`] with
+    /// [`TrainingOrigin::Explicit`], so it never skips a message as
+    /// self-filtered.
+    pub fn train_message(
+        &self,
+        msg: &dyn TrainableMessage,
+        is_spam: bool,
+    ) -> Result<bool, TrainError> {
+        self.train_message_with_origin(msg, is_spam, TrainingOrigin::Explicit)
+    }
+
+    /// Whether strict mode must skip this message as self-filtered.
+    ///
+    /// True only for an automatic request to learn spam, in strict mode, for a
+    /// message not yet trained whose stored classification is Spam.
+    fn is_self_filtered(
+        roni: Option<&RoniState>,
+        existing: Option<&MessageInfo>,
+        is_spam: bool,
+        origin: TrainingOrigin,
+    ) -> bool {
+        origin == TrainingOrigin::Automatic
+            && is_spam
+            && roni.is_some_and(|r| r.level == RoniLevel::Strict)
+            && existing.is_some_and(|i| {
+                i.trained_as.is_none() && i.classification == Some(Classification::Spam)
+            })
+    }
+
+    /// Train a single message, telling the engine who asked for it.
+    ///
+    /// Same as [`Self::train_message`], except that in strict mode an
+    /// [`TrainingOrigin::Automatic`] request for an untrained message whose
+    /// stored classification is Spam returns
+    /// [`TrainError::SkippedSelfFiltered`] (Req 7.1). Lenient and disabled
+    /// never skip (Req 7.2), and explicit requests are never skipped (Req 7.3).
+    pub fn train_message_with_origin(
+        &self,
+        msg: &dyn TrainableMessage,
+        is_spam: bool,
+        origin: TrainingOrigin,
+    ) -> Result<bool, TrainError> {
+        let roni = self.roni_snapshot();
+
+        if roni.as_ref().is_some_and(|r| r.level == RoniLevel::Strict)
+            && origin == TrainingOrigin::Automatic
+            && is_spam
+        {
+            let existing = {
+                let db = self.message_db.lock()
+                    .map_err(|_| TrainError::MessageDbLockPoisoned)?;
+                db.load_msg(msg.get_search_key())
+            };
+            if Self::is_self_filtered(roni.as_ref(), existing.as_ref(), is_spam, origin) {
+                self.logger.info("train", &format!(
+                    "Skipped '{}': filtered as spam by SpamBayes (strict mode, not trained)",
+                    msg.get_display_id()
+                ));
+                return Err(TrainError::SkippedSelfFiltered);
+            }
+        }
+
+        let Some(roni) = roni else {
+            return self.train_message_core(msg, is_spam);
+        };
+
+        if !is_spam {
+            let trained = self.train_message_core(msg, false)?;
+            if trained {
+                if let Ok(raw) = msg.get_raw_content() {
+                    let unique: HashSet<Vec<u8>> =
+                        self.tokenizer.tokenize(&raw).into_iter().collect();
+                    roni.add_to_pool(unique, false);
+                }
+            }
+            return Ok(trained);
+        }
+
+        // Already trained as spam: the core path skips it, nothing to check.
+        let already_spam = {
+            let db = self.message_db.lock()
+                .map_err(|_| TrainError::MessageDbLockPoisoned)?;
+            db.load_msg(msg.get_search_key()).and_then(|i| i.trained_as) == Some(true)
+        };
+        if already_spam {
+            return self.train_message_core(msg, true);
+        }
+
+        let raw = msg.get_raw_content()
+            .map_err(|e| TrainError::ContentExtraction(e.to_string()))?;
+        let unique: HashSet<Vec<u8>> = self.tokenizer.tokenize(&raw).into_iter().collect();
+
+        if let Some(reason) = self.roni_rejection(&roni, &unique, msg.get_search_key())? {
+            return Err(self.record_rejection(&roni, &msg.get_display_id(), reason));
+        }
+
+        let trained = self.train_message_core(msg, true)?;
+        if trained {
+            roni.add_to_pool(unique, true);
+        }
+        Ok(trained)
+    }
+
+    /// Log one line for a rejection, count it in the statistics, and build
+    /// the error. Only reached in lenient and strict mode.
+    ///
+    /// Line format: `RONI rejected message id='<id>' mode=<mode> reason=<name>
+    /// (<value> exceeds limit <limit>)`; the parenthesised part is the
+    /// reason's own text, which carries the measured value and the limit.
+    fn record_rejection(&self, roni: &RoniState, id: &str, reason: RejectReason) -> TrainError {
+        let mode = match roni.level {
+            RoniLevel::Lenient => "lenient",
+            RoniLevel::Strict => "strict",
+        };
+        let name = match &reason {
+            RejectReason::TooManyTokens { .. } => "token-cap",
+            RejectReason::HamTokenRatio { .. } => "ham-token-ratio",
+            RejectReason::NegativeImpact { .. } => "roni-impact",
+        };
+        self.logger.info("train", &format!(
+            "RONI rejected message id='{id}' mode={mode} reason={name} ({reason})"
+        ));
+        if let Some(stats) = &self.statistics {
+            stats.on_roni_rejected();
+        }
+        TrainError::RejectedByRoni(reason)
+    }
+
+    /// Check a spam candidate the user trained explicitly (Spam button)
+    /// without learning it.
+    ///
+    /// Disabled mode returns `Ok(())` and does nothing else. Otherwise the
+    /// token guards and RONI check run; a failure is logged and counted and
+    /// returns [`TrainError::RejectedByRoni`]. The caller then learns the
+    /// message and calls [`Self::note_explicit_spam_accepted`], or reports
+    /// the rejection and leaves the message where it is.
+    pub fn check_explicit_spam(&self, raw: &[u8], id: &str) -> Result<(), TrainError> {
+        let Some(roni) = self.roni_snapshot() else { return Ok(()) };
+        let unique: HashSet<Vec<u8>> = self.tokenizer.tokenize(raw).into_iter().collect();
+        match self.roni_rejection(&roni, &unique, id.as_bytes())? {
+            Some(reason) => Err(self.record_rejection(&roni, id, reason)),
+            None => Ok(()),
+        }
+    }
+
+    /// Add an explicitly trained, accepted spam message to the sample pool.
+    /// No-op when disabled.
+    pub fn note_explicit_spam_accepted(&self, raw: &[u8]) {
+        if let Some(roni) = self.roni_snapshot() {
+            let unique: HashSet<Vec<u8>> = self.tokenizer.tokenize(raw).into_iter().collect();
+            roni.add_to_pool(unique, true);
+        }
+    }
+
+    /// Run the token guards and the RONI impact check for a spam candidate.
+    ///
+    /// Returns the rejection reason, or `None` when the message may be
+    /// trained. Does not modify the classifier.
+    fn roni_rejection(
+        &self,
+        roni: &RoniState,
+        unique: &HashSet<Vec<u8>>,
+        search_key: &[u8],
+    ) -> Result<Option<RejectReason>, TrainError> {
+        let (guard, classifier_cfg) = {
+            let classifier = self.classifier.lock()
+                .map_err(|_| TrainError::ClassifierLockPoisoned)?;
+            (
+                TokenGuard::check(unique, &classifier, &roni.cfg),
+                classifier.config().clone(),
+            )
+        };
+        if let Err(reason) = guard {
+            return Ok(Some(reason));
+        }
+
+        let mut rng = XorShift64::new(roni_seed(search_key));
+        let pool = roni.pool.lock().unwrap_or_else(PoisonError::into_inner);
+        if let RoniVerdict::Reject(reason) = RoniEvaluator::evaluate(
+            unique,
+            &pool,
+            &roni.cfg,
+            &classifier_cfg,
+            RoniThresholds::default(),
+            &mut rng,
+        ) {
+            return Ok(Some(reason));
+        }
+        Ok(None)
+    }
+
+    /// Train a single message as spam or ham (original path, no defense).
     ///
     /// Returns `true` if the message was newly trained (or retrained),
     /// `false` if it was already correctly trained and skipped.
@@ -220,7 +663,11 @@ impl TrainingEngine {
     /// - If trained with correct classification: skip (Req 9.4)
     ///
     /// # Validates: Requirements 9.2, 9.3, 9.4
-    pub fn train_message(
+    ///
+    /// This is the original learning path, unchanged. [`Self::train_message`]
+    /// calls it directly when the poisoning defense is disabled or the
+    /// message is ham.
+    pub(crate) fn train_message_core(
         &self,
         msg: &dyn TrainableMessage,
         is_spam: bool,
@@ -483,6 +930,68 @@ impl TrainingEngine {
         Ok(())
     }
 
+    /// Look up the stored metadata for a message by its key.
+    pub fn lookup_message(&self, key: &[u8]) -> Option<MessageInfo> {
+        self.message_db.lock().ok().and_then(|db| db.load_msg(key))
+    }
+
+    /// Remember how the filter classified a message, so a later user move
+    /// (recovery from spam/unsure, or a manual drag to the spam folder) can
+    /// be turned into incremental training.
+    ///
+    /// `original_folder` must be `Some` only when the filter actually moved
+    /// the message out of the watched folder. An existing training state is
+    /// preserved.
+    pub fn record_classification(
+        &self,
+        key: &[u8],
+        message_id: &str,
+        classification: Classification,
+        score_pct: f64,
+        original_folder: Option<FolderId>,
+    ) {
+        let Ok(mut db) = self.message_db.lock() else { return };
+        let trained_as = db.load_msg(key).and_then(|i| i.trained_as);
+        db.store_msg(key, &MessageInfo {
+            trained_as,
+            classification: Some(classification),
+            score: Some(score_pct / 100.0),
+            message_id: message_id.to_string(),
+            original_folder,
+        });
+    }
+
+    /// Train a message from its raw content as spam or ham, undoing any
+    /// earlier opposite training, then persist the classifier.
+    ///
+    /// Does nothing if the message is already trained the requested way.
+    /// Spam candidates go through the training-poisoning check first.
+    pub fn train_message_raw(
+        &self,
+        key: &[u8],
+        raw: &[u8],
+        display: &str,
+        as_spam: bool,
+    ) -> Result<(), TrainError> {
+        let existing = self.lookup_message(key);
+        if existing.as_ref().and_then(|i| i.trained_as) == Some(as_spam) {
+            return Ok(());
+        }
+        if as_spam {
+            self.check_explicit_spam(raw, display)?;
+        }
+        let msg = RawTrainableMessage {
+            key: key.to_vec(),
+            raw: raw.to_vec(),
+            display: display.to_string(),
+        };
+        self.perform_incremental_train(&msg, key, &existing, as_spam)?;
+        if as_spam {
+            self.note_explicit_spam_accepted(raw);
+        }
+        self.save_post_incremental()
+    }
+
     /// Persist the classifier state after incremental training.
     ///
     /// This method saves the current classifier token data and global counts
@@ -491,6 +1000,7 @@ impl TrainingEngine {
     ///
     /// # Validates: Requirement 10.4
     pub fn save_post_incremental(&self) -> Result<(), TrainError> {
+        self.save_roni_pool();
         let classifier = self.classifier.lock()
             .map_err(|_| TrainError::ClassifierLockPoisoned)?;
 
@@ -756,9 +1266,10 @@ impl TrainingEngine {
             "train",
             &format!(
                 "Training complete. Total ham: {}, Total spam: {}. \
-                 Processed: {}, New entries: {}, Errors: {}",
+                 Processed: {}, New entries: {}, Errors: {}, Rejected by RONI: {}",
                 nham, nspam,
-                result.total_processed, result.new_entries, result.errors
+                result.total_processed, result.new_entries, result.errors,
+                result.rejected_roni
             ),
         );
 
@@ -1183,6 +1694,8 @@ impl TrainingEngine {
         let mut work_items: Vec<MessageWork> = Vec::new();
         let mut total_processed: u32 = 0;
         let mut errors: u32 = 0;
+        let mut skipped_self_filtered: u32 = 0;
+        let roni_at_start = self.roni_snapshot();
 
         // Helper to collect messages from a list of folders.
         let mut collect_from_folders = |folders: &[FolderId], is_spam: bool| {
@@ -1222,6 +1735,20 @@ impl TrainingEngine {
                     let needs_training = !matches!(existing_info.as_ref().and_then(|info| info.trained_as), Some(prev_is_spam) if prev_is_spam == is_spam);
 
                     if !needs_training {
+                        continue;
+                    }
+
+                    // Strict mode: do not learn from our own spam verdicts.
+                    if Self::is_self_filtered(
+                        roni_at_start.as_ref(),
+                        existing_info.as_ref(),
+                        is_spam,
+                        TrainingOrigin::Automatic,
+                    ) {
+                        self.logger.info("train", &format!(
+                            "Skipped '{display_id}': filtered as spam by SpamBayes (strict mode, not trained)"
+                        ));
+                        skipped_self_filtered += 1;
                         continue;
                     }
 
@@ -1298,6 +1825,8 @@ impl TrainingEngine {
 
         // Apply tokenized results to the classifier (serialized step).
         let mut new_entries: u32 = 0;
+        let mut rejected_roni: u32 = 0;
+        let roni = self.roni_snapshot();
         for result in &tokenized_results {
             // Re-check existing training state (may have changed since collection).
             let existing_info = {
@@ -1306,7 +1835,26 @@ impl TrainingEngine {
                 db.load_msg(&result.search_key)
             };
 
-            match existing_info.as_ref().and_then(|info| info.trained_as) {
+            let prev_trained = existing_info.as_ref().and_then(|info| info.trained_as);
+
+            // Same gate as `train_message`: spam not yet trained as spam must
+            // pass the poisoning defense. A rejection is a counted non-failure.
+            let mut unique_tokens: Option<HashSet<Vec<u8>>> = None;
+            if let Some(roni) = &roni {
+                let unique: HashSet<Vec<u8>> = result.tokens.iter().cloned().collect();
+                if result.is_spam && prev_trained != Some(true) {
+                    if let Some(reason) =
+                        self.roni_rejection(roni, &unique, &result.search_key)?
+                    {
+                        let _ = self.record_rejection(roni, &result.display_id, reason);
+                        rejected_roni += 1;
+                        continue;
+                    }
+                }
+                unique_tokens = Some(unique);
+            }
+
+            match prev_trained {
                 Some(prev_is_spam) if prev_is_spam == result.is_spam => {
                     // Already correctly trained — skip.
                     continue;
@@ -1348,6 +1896,10 @@ impl TrainingEngine {
                 db.store_msg(&result.search_key, &new_info);
             }
 
+            if let (Some(roni), Some(unique)) = (&roni, unique_tokens) {
+                roni.add_to_pool(unique, result.is_spam);
+            }
+
             new_entries += 1;
         }
 
@@ -1365,7 +1917,8 @@ impl TrainingEngine {
             "train",
             &format!(
                 "Concurrent training complete ({num_workers} workers). Total ham: {nham}, Total spam: {nspam}. \
-                 Processed: {total_processed}, New entries: {new_entries}, Errors: {errors}"
+                 Processed: {total_processed}, New entries: {new_entries}, Errors: {errors}, \
+                 Rejected by RONI: {rejected_roni}, Skipped self-filtered: {skipped_self_filtered}"
             ),
         );
 
@@ -1373,6 +1926,8 @@ impl TrainingEngine {
             total_processed,
             new_entries,
             errors,
+            rejected_roni,
+            skipped_self_filtered,
         })
     }
 
@@ -1414,12 +1969,20 @@ impl TrainingEngine {
             result.total_processed += 1;
 
             // Requirement 9.8: Handle per-message errors gracefully.
-            match self.train_message(msg.as_ref(), is_spam) {
+            match self.train_message_with_origin(msg.as_ref(), is_spam, TrainingOrigin::Automatic) {
                 Ok(true) => {
                     result.new_entries += 1;
                 }
                 Ok(false) => {
                     // Already correctly trained — skipped (Req 9.4).
+                }
+                Err(TrainError::SkippedSelfFiltered) => {
+                    // Counted non-failure; the skip was already logged.
+                    result.skipped_self_filtered += 1;
+                }
+                Err(TrainError::RejectedByRoni(_)) => {
+                    // Counted non-failure; the rejection was already logged.
+                    result.rejected_roni += 1;
                 }
                 Err(e) => {
                     // Requirement 9.8: Log error and continue.
@@ -3152,5 +3715,820 @@ mod tests {
 
         let classifier = engine.classifier.lock().unwrap();
         assert_eq!(classifier.nham(), 20);
+    }
+
+    // ─── RONI gated path ─────────────────────────────────────────────────
+
+    /// Message with `n` distinct words (a dictionary-attack stand-in).
+    fn make_dictionary_message(n: usize) -> Vec<u8> {
+        let body: Vec<String> = (0..n).map(|i| format!("wd{i:06}")).collect();
+        make_email_content("dictionary", &body.join(" "))
+    }
+
+    fn engine_with_mode(mode: RoniMode) -> TrainingEngine {
+        let engine = make_engine(MockMessageDb::new());
+        engine.set_roni_mode(mode);
+        engine
+    }
+
+    #[test]
+    fn roni_rejects_dictionary_attack_without_side_effects() {
+        for mode in [RoniMode::Lenient, RoniMode::Strict] {
+            let engine = engine_with_mode(mode);
+            let content = make_dictionary_message(30_000);
+            let msg = MockTrainableMessage::new(b"atk", &content);
+
+            let err = engine.train_message(&msg, true).unwrap_err();
+            assert!(matches!(err, TrainError::RejectedByRoni(RejectReason::TooManyTokens { .. })));
+
+            let c = engine.classifier.lock().unwrap();
+            assert_eq!((c.nham(), c.nspam()), (0, 0));
+            drop(c);
+            assert!(engine.message_db.lock().unwrap().load_msg(b"atk").is_none());
+            assert_eq!(engine.roni_snapshot().unwrap().pool.lock().unwrap().counts(), (0, 0));
+        }
+    }
+
+    #[test]
+    fn roni_disabled_trains_dictionary_attack() {
+        let engine = engine_with_mode(RoniMode::Disabled);
+        assert!(engine.roni_snapshot().is_none());
+        let content = make_dictionary_message(30_000);
+        let msg = MockTrainableMessage::new(b"atk", &content);
+
+        assert!(engine.train_message(&msg, true).unwrap());
+        assert_eq!(engine.classifier.lock().unwrap().nspam(), 1);
+        assert!(engine.message_db.lock().unwrap().load_msg(b"atk").is_some());
+    }
+
+    #[test]
+    fn roni_accepts_normal_spam_and_ham_and_fills_pool() {
+        let engine = engine_with_mode(RoniMode::Lenient);
+        let spam = make_email_content("Buy now!", "Cheap pills discount offer");
+        let ham = make_email_content("Lunch", "See you at noon in the cafeteria");
+
+        assert!(engine.train_message(&MockTrainableMessage::new(b"s1", &spam), true).unwrap());
+        assert!(engine.train_message(&MockTrainableMessage::new(b"h1", &ham), false).unwrap());
+        // Already trained: skipped, pool unchanged.
+        assert!(!engine.train_message(&MockTrainableMessage::new(b"s1", &spam), true).unwrap());
+
+        let c = engine.classifier.lock().unwrap();
+        assert_eq!((c.nham(), c.nspam()), (1, 1));
+        drop(c);
+        assert_eq!(engine.roni_snapshot().unwrap().pool.lock().unwrap().counts(), (1, 1));
+    }
+
+    #[test]
+    fn roni_retrain_ham_to_spam_is_checked() {
+        let engine = engine_with_mode(RoniMode::Lenient);
+        let content = make_dictionary_message(30_000);
+        let msg = MockTrainableMessage::new(b"re", &content);
+
+        // Trained as ham first (ham is not gated).
+        assert!(engine.train_message(&msg, false).unwrap());
+        assert_eq!(engine.classifier.lock().unwrap().nham(), 1);
+
+        let err = engine.train_message(&msg, true).unwrap_err();
+        assert!(matches!(err, TrainError::RejectedByRoni(_)));
+
+        // Still trained as ham, counts unchanged.
+        let c = engine.classifier.lock().unwrap();
+        assert_eq!((c.nham(), c.nspam()), (1, 0));
+        drop(c);
+        let info = engine.message_db.lock().unwrap().load_msg(b"re").unwrap();
+        assert_eq!(info.trained_as, Some(false));
+    }
+
+    #[test]
+    fn roni_mode_change_applies_to_next_call() {
+        let engine = engine_with_mode(RoniMode::Lenient);
+        let content = make_dictionary_message(30_000);
+        let msg = MockTrainableMessage::new(b"atk", &content);
+        assert!(engine.train_message(&msg, true).is_err());
+
+        engine.set_roni_mode(RoniMode::Disabled);
+        assert!(engine.train_message(&msg, true).unwrap());
+    }
+
+    // ─── Task 5.3: RONI-gated training, extended coverage ────────────────
+
+    /// Size of the dictionary-attack fixture (about 90,000 unique tokens).
+    const ATTACK_TOKENS: usize = 90_000;
+
+    const ALL_MODES: [RoniMode; 3] = [RoniMode::Disabled, RoniMode::Lenient, RoniMode::Strict];
+
+    fn temp_dir_for(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "sb_train_roni_{tag}_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn engine_with_stats(dir: &std::path::Path) -> (TrainingEngine, StatisticsManager) {
+        let stats = StatisticsManager::new(dir, 1);
+        let classifier = Arc::new(Mutex::new(Classifier::with_defaults()));
+        let storage: Arc<Mutex<Box<dyn StorageBackend>>> =
+            Arc::new(Mutex::new(Box::new(MockStorage)));
+        let db: Arc<Mutex<Box<dyn MessageDatabase>>> =
+            Arc::new(Mutex::new(Box::new(MockMessageDb::new())));
+        let engine =
+            TrainingEngine::new(classifier, storage, db, make_logger(), Some(stats.clone()));
+        (engine, stats)
+    }
+
+    fn counts(engine: &TrainingEngine) -> (u64, u64) {
+        let c = engine.classifier.lock().unwrap();
+        (c.nham(), c.nspam())
+    }
+
+    fn token_snapshot(engine: &TrainingEngine) -> Vec<(Vec<u8>, (u32, u32))> {
+        let c = engine.classifier.lock().unwrap();
+        let mut v: Vec<_> = c
+            .word_info()
+            .iter()
+            .map(|(k, w)| (k.clone(), (w.spam_count, w.ham_count)))
+            .collect();
+        v.sort();
+        v
+    }
+
+    #[allow(clippy::option_option)] // mirrors MessageInfo.trained_as: absent vs untrained
+    fn trained_as(engine: &TrainingEngine, key: &[u8]) -> Option<Option<bool>> {
+        engine.message_db.lock().unwrap().load_msg(key).map(|i| i.trained_as)
+    }
+
+    #[test]
+    fn roni_disabled_matches_core_path_for_poisoned_spam() {
+        let content = make_dictionary_message(ATTACK_TOKENS);
+        let msg = MockTrainableMessage::new(b"atk", &content);
+
+        let dir_a = temp_dir_for("dis_a");
+        let (gated, stats_a) = engine_with_stats(&dir_a);
+        // A live state with a pool path, then switched off: must stay untouched.
+        let pool_path = dir_a.join("roni_pool.bin");
+        let gated = gated.with_roni(RoniState::with_pool(
+            RoniLevel::Strict,
+            SamplePool::new(),
+            Some(pool_path.clone()),
+        ));
+        gated.set_roni_mode(RoniMode::Disabled);
+
+        let dir_b = temp_dir_for("dis_b");
+        let (core, stats_b) = engine_with_stats(&dir_b);
+
+        assert!(gated.train_message(&msg, true).unwrap());
+        assert!(core.train_message_core(&msg, true).unwrap());
+
+        assert_eq!(counts(&gated), (0, 1));
+        assert_eq!(counts(&gated), counts(&core));
+        assert_eq!(token_snapshot(&gated), token_snapshot(&core));
+        assert_eq!(trained_as(&gated, b"atk"), Some(Some(true)));
+        assert_eq!(trained_as(&gated, b"atk"), trained_as(&core, b"atk"));
+        let (la, lb) = (stats_a.lifetime_stats(), stats_b.lifetime_stats());
+        assert_eq!(la.total_spam_trained, 1);
+        assert_eq!(la.total_spam_trained, lb.total_spam_trained);
+        assert_eq!(la.total_ham_trained, lb.total_ham_trained);
+
+        assert!(!pool_path.exists(), "disabled mode must not create roni_pool.bin");
+        assert!(!dir_b.join("roni_pool.bin").exists());
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
+    }
+
+    #[test]
+    fn roni_lenient_and_strict_reject_90k_token_spam() {
+        for mode in [RoniMode::Lenient, RoniMode::Strict] {
+            let dir = temp_dir_for("rej90");
+            let (engine, stats) = engine_with_stats(&dir);
+            engine.set_roni_mode(mode);
+            let content = make_dictionary_message(ATTACK_TOKENS);
+            let msg = MockTrainableMessage::new(b"atk", &content);
+
+            let err = engine.train_message(&msg, true).unwrap_err();
+            assert!(matches!(err, TrainError::RejectedByRoni(_)), "{mode:?}");
+            assert_eq!(counts(&engine), (0, 0));
+            assert_eq!(token_snapshot(&engine).len(), 0);
+            assert_eq!(trained_as(&engine, b"atk"), None);
+            assert_eq!(stats.lifetime_stats().total_spam_trained, 0);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn configure_roni_loads_pool_only_when_enabled_and_applies_mode_changes() {
+        let dir = temp_dir_for("cfgroni");
+        let path = dir.join("roni_pool.bin");
+        let mut seeded = SamplePool::new();
+        seeded.add(vec![b"x".to_vec()], false);
+        spambayes_storage::roni_pool::save_pool(&path, &seeded).unwrap();
+        let before = std::fs::read(&path).unwrap();
+
+        let (engine, _stats) = engine_with_stats(&dir);
+        engine.configure_roni(RoniMode::Disabled, &path);
+        assert!(engine.roni_snapshot().is_none(), "disabled must not load the pool");
+
+        // Disabled -> strict at runtime: pool is loaded on the next call.
+        engine.configure_roni(RoniMode::Strict, &path);
+        let snap = engine.roni_snapshot().unwrap();
+        assert_eq!(snap.level, RoniLevel::Strict);
+        assert_eq!(snap.pool.lock().unwrap().counts(), (1, 0));
+
+        // Strict -> lenient keeps the pool; lenient -> disabled drops the state.
+        engine.configure_roni(RoniMode::Lenient, &path);
+        assert_eq!(engine.roni_snapshot().unwrap().level, RoniLevel::Lenient);
+        engine.configure_roni(RoniMode::Disabled, &path);
+        assert!(engine.roni_snapshot().is_none());
+        assert_eq!(std::fs::read(&path).unwrap(), before, "file untouched");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn roni_pool_is_saved_every_interval_and_on_save_post_incremental() {
+        let dir = temp_dir_for("poolsave");
+        let path = dir.join("roni_pool.bin");
+        let (engine, _stats) = engine_with_stats(&dir);
+        engine.configure_roni(RoniMode::Lenient, &path);
+        assert!(!path.exists(), "a missing pool file is not created by loading");
+
+        let state = engine.roni_snapshot().unwrap();
+        for i in 0..RONI_POOL_SAVE_INTERVAL {
+            assert!(!path.exists(), "no save before the interval (i={i})");
+            state.add_to_pool(HashSet::from([format!("t{i}").into_bytes()]), false);
+        }
+        let (loaded, note) = spambayes_storage::roni_pool::load_pool(&path);
+        assert!(note.is_none());
+        assert_eq!(loaded.counts().0, RONI_POOL_SAVE_INTERVAL as usize);
+
+        state.add_to_pool(HashSet::from([b"extra".to_vec()]), true);
+        engine.save_post_incremental().unwrap();
+        let (loaded, _) = spambayes_storage::roni_pool::load_pool(&path);
+        assert_eq!(loaded.counts().1, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn roni_ham_training_identical_in_all_modes() {
+        let ham = make_email_content("Lunch", "See you at noon in the cafeteria");
+        let mut reference: Option<(Vec<_>, (u64, u64), u64)> = None;
+
+        for mode in ALL_MODES {
+            let dir = temp_dir_for("ham");
+            let (engine, stats) = engine_with_stats(&dir);
+            engine.set_roni_mode(mode);
+
+            let msg = MockTrainableMessage::new(b"h1", &ham);
+            assert!(engine.train_message(&msg, false).unwrap(), "{mode:?}");
+            // Second call is skipped in every mode.
+            assert!(!engine.train_message(&msg, false).unwrap(), "{mode:?}");
+            assert_eq!(trained_as(&engine, b"h1"), Some(Some(false)));
+
+            let snap = (
+                token_snapshot(&engine),
+                counts(&engine),
+                stats.lifetime_stats().total_ham_trained,
+            );
+            assert_eq!(snap.1, (1, 0));
+            assert_eq!(snap.2, 1);
+            match &reference {
+                None => reference = Some(snap),
+                Some(r) => assert_eq!(&snap, r, "{mode:?} differs from first mode"),
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// Mixed folders: 6 normal spam, 3 poisoned spam, 4 ham.
+    fn mixed_provider() -> (MockFolderProvider, TrainingConfig) {
+        let ham_folder = make_ham_folder_id();
+        let spam_folder = make_spam_folder_id();
+
+        let ham: Vec<(Vec<u8>, Vec<u8>)> = (0..4)
+            .map(|i| {
+                (
+                    format!("ham_{i}").into_bytes(),
+                    make_email_content(&format!("Work {i}"), &format!("Meeting notes number {i}")),
+                )
+            })
+            .collect();
+        let mut spam: Vec<(Vec<u8>, Vec<u8>)> = (0..6)
+            .map(|i| {
+                (
+                    format!("spam_{i}").into_bytes(),
+                    make_email_content(&format!("Offer {i}"), &format!("Cheap pills free money {i}")),
+                )
+            })
+            .collect();
+        for i in 0..3 {
+            spam.push((
+                format!("atk_{i}").into_bytes(),
+                make_dictionary_message(ATTACK_TOKENS + i),
+            ));
+        }
+
+        let provider = MockFolderProvider::new()
+            .add_folder_with_messages(&ham_folder, ham)
+            .add_folder_with_messages(&spam_folder, spam);
+        let config = TrainingConfig {
+            ham_folder_ids: vec![ham_folder],
+            spam_folder_ids: vec![spam_folder],
+            ..TrainingConfig::default()
+        };
+        (provider, config)
+    }
+
+    fn mixed_keys() -> Vec<Vec<u8>> {
+        let mut keys: Vec<Vec<u8>> = (0..4).map(|i| format!("ham_{i}").into_bytes()).collect();
+        keys.extend((0..6).map(|i| format!("spam_{i}").into_bytes()));
+        keys.extend((0..3).map(|i| format!("atk_{i}").into_bytes()));
+        keys
+    }
+
+    #[test]
+    fn roni_batch_reports_rejection_count() {
+        for mode in [RoniMode::Lenient, RoniMode::Strict] {
+            let engine = engine_with_mode(mode);
+            let (provider, config) = mixed_provider();
+            let mut progress = MockProgress::new();
+            let result = engine.train_batch(&config, &provider, &mut progress).unwrap();
+
+            assert_eq!(result.total_processed, 13, "{mode:?}");
+            assert_eq!(result.rejected_roni, 3, "{mode:?}");
+            assert_eq!(result.new_entries, 10, "{mode:?}");
+            assert_eq!(result.errors, 0, "{mode:?}");
+            assert_eq!(counts(&engine), (4, 6));
+            for i in 0..3 {
+                assert_eq!(trained_as(&engine, format!("atk_{i}").as_bytes()), None);
+            }
+        }
+    }
+
+    #[test]
+    fn roni_batch_disabled_trains_everything_and_rejects_none() {
+        let engine = engine_with_mode(RoniMode::Disabled);
+        let (provider, config) = mixed_provider();
+        let mut progress = MockProgress::new();
+        let result = engine.train_batch(&config, &provider, &mut progress).unwrap();
+
+        assert_eq!(result.rejected_roni, 0);
+        assert_eq!(result.new_entries, 13);
+        assert_eq!(counts(&engine), (4, 9));
+    }
+
+    /// Mark `spam_0..spam_2` as filtered by the add-in and never trained.
+    fn mark_self_filtered(engine: &TrainingEngine) {
+        let mut db = engine.message_db.lock().unwrap();
+        for i in 0..3 {
+            let key = format!("spam_{i}").into_bytes();
+            db.store_msg(&key, &MessageInfo {
+                trained_as: None,
+                classification: Some(Classification::Spam),
+                score: Some(0.99),
+                message_id: format!("spam_{i}"),
+                original_folder: None,
+            });
+        }
+    }
+
+    #[test]
+    fn self_filtered_skip_applies_in_strict_batch_only() {
+        for (mode, skipped) in [
+            (RoniMode::Disabled, 0),
+            (RoniMode::Lenient, 0),
+            (RoniMode::Strict, 3),
+        ] {
+            for concurrent in [false, true] {
+                let engine = engine_with_mode(mode);
+                mark_self_filtered(&engine);
+                let (provider, config) = mixed_provider();
+                let mut progress = MockProgress::new();
+                let result = if concurrent {
+                    engine.train_batch_concurrent(&config, &provider, &mut progress, 2)
+                } else {
+                    engine.train_batch(&config, &provider, &mut progress)
+                }
+                .unwrap();
+
+                assert_eq!(result.skipped_self_filtered, skipped, "{mode:?} concurrent={concurrent}");
+                assert_eq!(result.errors, 0, "{mode:?} concurrent={concurrent}");
+                let trained = trained_as(&engine, b"spam_0").unwrap();
+                assert_eq!(trained.is_some(), skipped == 0, "{mode:?} concurrent={concurrent}");
+            }
+        }
+    }
+
+    #[test]
+    fn self_filtered_is_never_skipped_for_explicit_training() {
+        let engine = engine_with_mode(RoniMode::Strict);
+        mark_self_filtered(&engine);
+        let content = make_email_content("Offer 0", "Cheap pills free money 0");
+        let msg = MockTrainableMessage::new(b"spam_0", &content);
+
+        let err = engine
+            .train_message_with_origin(&msg, true, TrainingOrigin::Automatic)
+            .unwrap_err();
+        assert!(matches!(err, TrainError::SkippedSelfFiltered));
+        assert!(engine.train_message(&msg, true).unwrap());
+        assert_eq!(trained_as(&engine, b"spam_0"), Some(Some(true)));
+    }
+
+    #[test]
+    fn roni_concurrent_batch_accepts_same_set_as_sequential() {
+        for mode in ALL_MODES {
+            let seq = engine_with_mode(mode);
+            let (provider, config) = mixed_provider();
+            let mut p1 = MockProgress::new();
+            let r_seq = seq.train_batch(&config, &provider, &mut p1).unwrap();
+
+            let conc = engine_with_mode(mode);
+            let (provider, config) = mixed_provider();
+            let mut p2 = MockProgress::new();
+            let r_conc = conc
+                .train_batch_concurrent(&config, &provider, &mut p2, 4)
+                .unwrap();
+
+            assert_eq!(r_seq.total_processed, r_conc.total_processed, "{mode:?}");
+            assert_eq!(r_seq.new_entries, r_conc.new_entries, "{mode:?}");
+            assert_eq!(r_seq.errors, r_conc.errors, "{mode:?}");
+            assert_eq!(r_seq.rejected_roni, r_conc.rejected_roni, "{mode:?}");
+            for key in mixed_keys() {
+                assert_eq!(
+                    trained_as(&seq, &key),
+                    trained_as(&conc, &key),
+                    "{mode:?} {}",
+                    String::from_utf8_lossy(&key)
+                );
+            }
+            assert_eq!(counts(&seq), counts(&conc), "{mode:?}");
+            assert_eq!(token_snapshot(&seq), token_snapshot(&conc), "{mode:?}");
+        }
+    }
+
+    // ─── Task 6.2: strict-mode self-filtered block, matrix ───────────────
+
+    /// How the message came to be in the spam folder.
+    #[derive(Debug, Clone, Copy)]
+    enum Origin {
+        /// The add-in classified it as spam and moved it (stored Spam, untrained).
+        SelfFiltered,
+        /// The user moved it; the add-in stored no verdict.
+        UserMovedNoRecord,
+        /// The user moved it; the add-in had scored it Ham.
+        UserMovedScoredHam,
+        /// The user moved it; the add-in had scored it Unsure.
+        UserMovedScoredUnsure,
+    }
+
+    const ALL_ORIGINS: [Origin; 4] = [
+        Origin::SelfFiltered,
+        Origin::UserMovedNoRecord,
+        Origin::UserMovedScoredHam,
+        Origin::UserMovedScoredUnsure,
+    ];
+
+    fn store_record(
+        engine: &TrainingEngine,
+        key: &[u8],
+        classification: Option<Classification>,
+        trained_as: Option<bool>,
+    ) {
+        engine.message_db.lock().unwrap().store_msg(key, &MessageInfo {
+            trained_as,
+            classification,
+            score: Some(0.5),
+            message_id: String::from_utf8_lossy(key).into_owned(),
+            original_folder: None,
+        });
+    }
+
+    fn setup_origin(engine: &TrainingEngine, key: &[u8], origin: Origin) {
+        match origin {
+            Origin::SelfFiltered => store_record(engine, key, Some(Classification::Spam), None),
+            Origin::UserMovedNoRecord => {}
+            Origin::UserMovedScoredHam => store_record(engine, key, Some(Classification::Ham), None),
+            Origin::UserMovedScoredUnsure => {
+                store_record(engine, key, Some(Classification::Unsure), None);
+            }
+        }
+    }
+
+    fn spam_content() -> Vec<u8> {
+        make_email_content("Offer", "Cheap pills free money")
+    }
+
+    #[test]
+    fn self_filtered_matrix_automatic_origin() {
+        for mode in ALL_MODES {
+            for origin in ALL_ORIGINS {
+                let engine = engine_with_mode(mode);
+                setup_origin(&engine, b"m1", origin);
+                let content = spam_content();
+                let msg = MockTrainableMessage::new(b"m1", &content);
+
+                let result = engine.train_message_with_origin(&msg, true, TrainingOrigin::Automatic);
+                let expect_skip =
+                    matches!(mode, RoniMode::Strict) && matches!(origin, Origin::SelfFiltered);
+                let ctx = format!("{mode:?} {origin:?}");
+                if expect_skip {
+                    assert!(matches!(result, Err(TrainError::SkippedSelfFiltered)), "{ctx}");
+                    assert_eq!(counts(&engine), (0, 0), "{ctx}");
+                    assert!(token_snapshot(&engine).is_empty(), "{ctx}");
+                    assert_eq!(trained_as(&engine, b"m1"), Some(None), "{ctx}");
+                } else {
+                    assert!(result.unwrap(), "{ctx}");
+                    assert_eq!(counts(&engine), (0, 1), "{ctx}");
+                    assert_eq!(trained_as(&engine, b"m1"), Some(Some(true)), "{ctx}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn self_filtered_matrix_explicit_origin_never_skips() {
+        for mode in ALL_MODES {
+            for origin in ALL_ORIGINS {
+                let engine = engine_with_mode(mode);
+                setup_origin(&engine, b"m1", origin);
+                let content = spam_content();
+                let msg = MockTrainableMessage::new(b"m1", &content);
+                let ctx = format!("{mode:?} {origin:?}");
+
+                let r = engine.train_message_with_origin(&msg, true, TrainingOrigin::Explicit);
+                assert!(r.unwrap(), "{ctx}");
+                assert_eq!(counts(&engine), (0, 1), "{ctx}");
+                assert_eq!(trained_as(&engine, b"m1"), Some(Some(true)), "{ctx}");
+            }
+        }
+    }
+
+    #[test]
+    fn self_filtered_explicit_wrapper_matches_explicit_origin() {
+        for mode in ALL_MODES {
+            let a = engine_with_mode(mode);
+            let b = engine_with_mode(mode);
+            setup_origin(&a, b"m1", Origin::SelfFiltered);
+            setup_origin(&b, b"m1", Origin::SelfFiltered);
+            let content = spam_content();
+            let msg = MockTrainableMessage::new(b"m1", &content);
+
+            assert!(a.train_message(&msg, true).unwrap(), "{mode:?}");
+            assert!(
+                b.train_message_with_origin(&msg, true, TrainingOrigin::Explicit).unwrap(),
+                "{mode:?}"
+            );
+            assert_eq!(counts(&a), counts(&b), "{mode:?}");
+            assert_eq!(token_snapshot(&a), token_snapshot(&b), "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn self_filtered_never_blocks_ham_training() {
+        for mode in ALL_MODES {
+            let engine = engine_with_mode(mode);
+            // A stored Spam verdict must not block learning the message as ham.
+            setup_origin(&engine, b"h1", Origin::SelfFiltered);
+            let content = make_email_content("Lunch", "See you at noon");
+            let msg = MockTrainableMessage::new(b"h1", &content);
+
+            let r = engine.train_message_with_origin(&msg, false, TrainingOrigin::Automatic);
+            assert!(r.unwrap(), "{mode:?}");
+            assert_eq!(counts(&engine), (1, 0), "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn self_filtered_already_trained_handled_as_before() {
+        for mode in ALL_MODES {
+            let content = spam_content();
+            let msg = MockTrainableMessage::new(b"m1", &content);
+
+            // Already trained as spam: no-op, never reported as a skip.
+            let engine = engine_with_mode(mode);
+            store_record(&engine, b"m1", Some(Classification::Spam), Some(true));
+            let r = engine.train_message_with_origin(&msg, true, TrainingOrigin::Automatic);
+            assert!(!r.unwrap(), "{mode:?}");
+            assert_eq!(counts(&engine), (0, 0), "{mode:?}");
+            assert_eq!(trained_as(&engine, b"m1"), Some(Some(true)), "{mode:?}");
+
+            // Trained as ham, stored Spam verdict: still retrained as spam.
+            let engine = engine_with_mode(mode);
+            assert!(engine.train_message(&msg, false).unwrap(), "{mode:?}");
+            store_record(&engine, b"m1", Some(Classification::Spam), Some(false));
+            assert_eq!(counts(&engine), (1, 0), "{mode:?}");
+            let r = engine.train_message_with_origin(&msg, true, TrainingOrigin::Automatic);
+            assert!(r.unwrap(), "{mode:?}");
+            assert_eq!(counts(&engine), (0, 1), "{mode:?}");
+            assert_eq!(trained_as(&engine, b"m1"), Some(Some(true)), "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn self_filtered_batch_counts_only_self_filtered_and_not_as_errors() {
+        // spam_0..2 self-filtered, spam_3 user-moved with a Ham verdict,
+        // spam_4..5 have no record. Only the first three are skipped in strict.
+        let engine = engine_with_mode(RoniMode::Strict);
+        mark_self_filtered(&engine);
+        setup_origin(&engine, b"spam_3", Origin::UserMovedScoredHam);
+        let (provider, config) = mixed_provider();
+        let mut progress = MockProgress::new();
+        let result = engine.train_batch(&config, &provider, &mut progress).unwrap();
+
+        assert_eq!(result.skipped_self_filtered, 3);
+        assert_eq!(result.rejected_roni, 3);
+        assert_eq!(result.errors, 0);
+        for i in 0..3 {
+            assert_eq!(trained_as(&engine, format!("spam_{i}").as_bytes()), Some(None));
+        }
+        for i in 3..6 {
+            assert_eq!(trained_as(&engine, format!("spam_{i}").as_bytes()), Some(Some(true)));
+        }
+        assert_eq!(counts(&engine), (4, 3));
+
+        // A second run skips the same messages again.
+        let mut progress = MockProgress::new();
+        let again = engine.train_batch(&config, &provider, &mut progress).unwrap();
+        assert_eq!(again.skipped_self_filtered, 3);
+        assert_eq!(counts(&engine), (4, 3));
+    }
+
+    #[test]
+    fn self_filtered_skip_is_logged_with_message_id() {
+        let dir = temp_dir_for("sflog");
+        let log_path = dir.join("train.log");
+        let logger = Arc::new(Logger::new(&log_path, crate::LogLevel::Verbose).unwrap());
+        let classifier = Arc::new(Mutex::new(Classifier::with_defaults()));
+        let storage: Arc<Mutex<Box<dyn StorageBackend>>> =
+            Arc::new(Mutex::new(Box::new(MockStorage)));
+        let db: Arc<Mutex<Box<dyn MessageDatabase>>> =
+            Arc::new(Mutex::new(Box::new(MockMessageDb::new())));
+        let engine = TrainingEngine::new(classifier, storage, db, logger, None);
+        engine.set_roni_mode(RoniMode::Strict);
+        setup_origin(&engine, b"m1", Origin::SelfFiltered);
+        let content = spam_content();
+        let msg = MockTrainableMessage::new(b"m1", &content);
+
+        let r = engine.train_message_with_origin(&msg, true, TrainingOrigin::Automatic);
+        assert!(matches!(r, Err(TrainError::SkippedSelfFiltered)));
+
+        let log = std::fs::read_to_string(&log_path).unwrap();
+        let line = log
+            .lines()
+            .find(|l| l.contains("Skipped"))
+            .expect("skip must be logged");
+        assert!(line.contains(&msg.get_display_id()), "{line}");
+        assert!(line.contains("filtered as spam by SpamBayes"), "{line}");
+
+        // An explicit request logs no skip.
+        let before = log.lines().filter(|l| l.contains("Skipped")).count();
+        assert!(engine.train_message(&msg, true).unwrap());
+        let log = std::fs::read_to_string(&log_path).unwrap();
+        assert_eq!(log.lines().filter(|l| l.contains("Skipped")).count(), before);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ─── Task 7.3: logging, statistics counter, runtime mode change ──────
+
+    /// Engine with its own log file and statistics in `dir`.
+    fn engine_with_log(dir: &std::path::Path) -> (TrainingEngine, StatisticsManager, PathBuf) {
+        let log_path = dir.join("train.log");
+        let logger = Arc::new(Logger::new(&log_path, crate::LogLevel::Verbose).unwrap());
+        let stats = StatisticsManager::new(dir, 1);
+        let classifier = Arc::new(Mutex::new(Classifier::with_defaults()));
+        let storage: Arc<Mutex<Box<dyn StorageBackend>>> =
+            Arc::new(Mutex::new(Box::new(MockStorage)));
+        let db: Arc<Mutex<Box<dyn MessageDatabase>>> =
+            Arc::new(Mutex::new(Box::new(MockMessageDb::new())));
+        let engine = TrainingEngine::new(classifier, storage, db, logger, Some(stats.clone()));
+        (engine, stats, log_path)
+    }
+
+    fn roni_lines(log_path: &std::path::Path) -> Vec<String> {
+        std::fs::read_to_string(log_path)
+            .unwrap_or_default()
+            .lines()
+            .filter(|l| l.contains("RONI") || l.contains("Training protection"))
+            .map(str::to_string)
+            .collect()
+    }
+
+    #[test]
+    fn roni_rejection_log_line_has_id_mode_reason_value_and_limit() {
+        for (mode, text) in [(RoniMode::Lenient, "lenient"), (RoniMode::Strict, "strict")] {
+            let dir = temp_dir_for("rejlog");
+            let (engine, _stats, log_path) = engine_with_log(&dir);
+            engine.set_roni_mode(mode);
+            let content = make_dictionary_message(ATTACK_TOKENS);
+            let msg = MockTrainableMessage::new(b"atk", &content);
+
+            let err = engine.train_message(&msg, true).unwrap_err();
+            assert!(matches!(err, TrainError::RejectedByRoni(_)));
+
+            let lines = roni_lines(&log_path);
+            let rejected: Vec<_> = lines.iter().filter(|l| l.contains("RONI rejected")).collect();
+            assert_eq!(rejected.len(), 1, "{lines:?}");
+            let line = rejected[0];
+            assert!(line.contains(&msg.get_display_id()), "{line}");
+            assert!(line.contains(&format!("mode={text}")), "{line}");
+            assert!(line.contains("reason=token-cap"), "{line}");
+            // Value and limit: "too many unique tokens (<value> > <cap>)".
+            let inner = line.rsplit_once('(').unwrap().1.trim_end_matches(')');
+            let nums: Vec<u64> = inner
+                .split(|c: char| !c.is_ascii_digit())
+                .filter_map(|s| s.parse().ok())
+                .collect();
+            assert_eq!(nums.len(), 2, "{line}");
+            assert!(nums[0] > nums[1], "value must exceed limit: {line}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn roni_rejection_increments_counter_and_accepted_spam_does_not() {
+        let dir = temp_dir_for("rejcnt");
+        let (engine, stats, _log) = engine_with_log(&dir);
+        engine.set_roni_mode(RoniMode::Lenient);
+        let attack = make_dictionary_message(ATTACK_TOKENS);
+
+        for i in 0..2 {
+            let key = format!("atk{i}");
+            let msg = MockTrainableMessage::new(key.as_bytes(), &attack);
+            assert!(engine.train_message(&msg, true).is_err());
+        }
+        assert_eq!(stats.lifetime_stats().roni_rejected, 2);
+
+        let ok = spam_content();
+        assert!(engine.train_message(&MockTrainableMessage::new(b"ok", &ok), true).unwrap());
+        assert_eq!(stats.lifetime_stats().roni_rejected, 2);
+
+        // Persisted (save interval is 1) and reloadable.
+        assert_eq!(StatisticsManager::new(&dir, 1).lifetime_stats().roni_rejected, 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn roni_disabled_writes_no_roni_log_lines_and_no_counter_change() {
+        let dir = temp_dir_for("dislog");
+        let (engine, stats, log_path) = engine_with_log(&dir);
+        engine.set_roni_mode(RoniMode::Disabled);
+        let attack = make_dictionary_message(ATTACK_TOKENS);
+        let msg = MockTrainableMessage::new(b"atk", &attack);
+
+        assert!(engine.train_message(&msg, true).unwrap());
+        let ham = MockTrainableMessage::new(b"h1", &attack);
+        assert!(engine.train_message(&ham, false).unwrap());
+        assert!(engine
+            .train_message_with_origin(&msg, true, TrainingOrigin::Automatic)
+            .is_ok());
+
+        assert!(roni_lines(&log_path).is_empty(), "{:?}", roni_lines(&log_path));
+        let lines = std::fs::read_to_string(&log_path).unwrap_or_default();
+        assert!(!lines.contains("Skipped"), "{lines}");
+        assert_eq!(stats.lifetime_stats().roni_rejected, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn configure_roni_logs_mode_once_on_first_load_and_on_change_only() {
+        let dir = temp_dir_for("modelog");
+        let path = dir.join("roni_pool.bin");
+        let (engine, _stats, log_path) = engine_with_log(&dir);
+
+        engine.configure_roni(RoniMode::Lenient, &path);
+        engine.configure_roni(RoniMode::Lenient, &path);
+        let lines = roni_lines(&log_path);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains("Lenient"), "{}", lines[0]);
+
+        engine.configure_roni(RoniMode::Strict, &path);
+        let lines = roni_lines(&log_path);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines[1].contains("Strict"), "{}", lines[1]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn configure_roni_mode_change_applies_to_next_training_call() {
+        let dir = temp_dir_for("modeapply");
+        let path = dir.join("roni_pool.bin");
+        let (engine, stats, _log) = engine_with_log(&dir);
+        let attack = make_dictionary_message(ATTACK_TOKENS);
+
+        engine.configure_roni(RoniMode::Strict, &path);
+        let m1 = MockTrainableMessage::new(b"a1", &attack);
+        assert!(matches!(engine.train_message(&m1, true), Err(TrainError::RejectedByRoni(_))));
+        assert_eq!(stats.lifetime_stats().roni_rejected, 1);
+
+        engine.configure_roni(RoniMode::Disabled, &path);
+        assert!(engine.train_message(&m1, true).unwrap());
+        assert_eq!(stats.lifetime_stats().roni_rejected, 1);
+
+        engine.configure_roni(RoniMode::Lenient, &path);
+        let m2 = MockTrainableMessage::new(b"a2", &attack);
+        assert!(matches!(engine.train_message(&m2, true), Err(TrainError::RejectedByRoni(_))));
+        assert_eq!(stats.lifetime_stats().roni_rejected, 2);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

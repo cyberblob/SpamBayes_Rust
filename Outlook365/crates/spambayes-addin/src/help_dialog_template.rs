@@ -24,7 +24,6 @@
 //!
 //! **Validates: Requirements 3.3, 3.4**
 
-#![allow(dead_code)]
 
 // ─── Dialog and Control IDs ──────────────────────────────────────────────────
 
@@ -95,6 +94,7 @@ const SS_LEFT: u32 = 0x0000_0000;
 /// let template = create_help_dialog_template();
 /// // Pass template.as_ptr() as LPCDLGTEMPLATE to CreateDialogIndirectParamW
 /// ```
+#[must_use]
 pub fn create_help_dialog_template() -> Vec<u8> {
     let mut buf = Vec::with_capacity(512);
 
