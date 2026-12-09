@@ -8,12 +8,12 @@
 ;   - Provides clean uninstall
 
 #define MyAppName "SpamBayes Outlook Add-in"
-#define MyAppVersion "0.3.0a13"
+#define MyAppVersion "0.3.0a14"
 ; Canonical SemVer string that matches the DLL's compiled-in CARGO_PKG_VERSION
 ; (env!("SPAMBAYES_VERSION")). Must be kept in sync with the workspace
 ; Cargo.toml `version` field. Used to stamp install_target_version into the
 ; user's INI so the add-in can detect a pending update that did not load.
-#define MyAppSemVer "0.3.0-alpha.13"
+#define MyAppSemVer "0.3.0-alpha.14"
 #define MyAppPublisher "SpamBayes Project"
 #define MyAppURL "https://github.com/cyberblob/SpamBayes_Rust"
 #define MyAppCopyright "Copyright (C) 2026 Douglas Farrell. Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0)."
@@ -392,8 +392,23 @@ begin
   end;
 end;
 
+// One-time change for 0.3.0a14 only: the update check default moved from
+// Monthly to Weekly. Switch users who still have Monthly in their profile INI.
+// Remove this procedure and its call in the release after a14.
+procedure SwitchUpdateCheckToWeekly();
+var
+  IniPath: String;
+begin
+  IniPath := ExpandConstant('{localappdata}\SpamBayes\default.ini');
+  if FileExists(IniPath) and
+     (CompareText(Trim(GetIniString('Update', 'check_interval', '', IniPath)), 'Monthly') = 0) then
+    SetIniString('Update', 'check_interval', 'Weekly', IniPath);
+end;
+
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
+  if CurStep = ssPostInstall then
+    SwitchUpdateCheckToWeekly();
   // Migration runs after the Rust DLL is registered, so the shared ProgID
   // already points at the Rust add-in and only the Python CLSID is removed.
   if (CurStep = ssPostInstall) and PythonFound and (MigratePage <> nil) and

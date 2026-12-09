@@ -638,6 +638,12 @@ impl ManagerWindow {
         config.filter.timer_interval = advanced_values.timer_interval;
         config.filter.timer_only_receive_folders = advanced_values.timer_only_receive_folders;
         config.filter.startup_scan_max_items = advanced_values.startup_scan_max_items;
+        config.filter.startup_settle_seconds = advanced_values.startup_settle_seconds;
+        config.filter.startup_settle_max_minutes = advanced_values.startup_settle_max_minutes;
+        config.filter.fast_batch_enabled = advanced_values.fast_batch_enabled;
+        config.filter.fast_batch_threshold = advanced_values.fast_batch_threshold;
+        config.filter.fast_batch_size = advanced_values.fast_batch_size;
+        config.filter.fast_batch_pause = advanced_values.fast_batch_pause;
         config.general.verbose = advanced_values.verbose;
         config.filter.save_spam_info = advanced_values.save_spam_info;
         config.update.check_interval = advanced_values.update_check_interval;

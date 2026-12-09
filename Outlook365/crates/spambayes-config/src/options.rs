@@ -210,6 +210,23 @@ pub struct FilterConfig {
     /// Maximum number of newest existing items the startup scan checks in
     /// each watched folder. `0` means no limit. Default: `0`.
     pub startup_scan_max_items: u32,
+    /// Enable fast batch processing for very large watched folders.
+    /// Default: `true`.
+    pub fast_batch_enabled: bool,
+    /// Fast batch mode starts when a watched folder holds at least this many
+    /// items. Default: `10000`.
+    pub fast_batch_threshold: u32,
+    /// Items processed per fast batch, with no delay between items.
+    /// Default: `500`.
+    pub fast_batch_size: u32,
+    /// Seconds to wait between fast batches. Default: `5.0`.
+    pub fast_batch_pause: f64,
+    /// After sync is reported complete, the startup scan waits until every
+    /// watched folder's item count is unchanged for this many seconds.
+    /// `0` disables the settle wait. Default: `30`.
+    pub startup_settle_seconds: u32,
+    /// Hard upper limit (minutes) on the settle wait. Default: `15`.
+    pub startup_settle_max_minutes: u32,
 }
 
 impl Default for FilterConfig {
@@ -239,6 +256,12 @@ impl Default for FilterConfig {
             clear_exchange_scl: false,
             timer_wait_for_sync: true,
             startup_scan_max_items: 0,
+            fast_batch_enabled: true,
+            fast_batch_threshold: 10_000,
+            fast_batch_size: 500,
+            fast_batch_pause: 5.0,
+            startup_settle_seconds: 30,
+            startup_settle_max_minutes: 15,
         }
     }
 }
@@ -494,7 +517,7 @@ impl Default for CalendarConfig {
 
 /// How often to check for updates.
 ///
-/// Default: `Monthly`.
+/// Default: `Weekly`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UpdateCheckInterval {
     /// Check once per week (every 168 hours).
@@ -523,19 +546,19 @@ impl UpdateCheckInterval {
     }
 
     /// Parse from INI string value.
-    /// Falls back to `Monthly` for unrecognised values.
+    /// Falls back to `Weekly` (the default) for unrecognised values.
     #[must_use]
     pub fn from_ini_str(s: &str) -> Self {
         match s.trim() {
-            "Weekly" | "weekly" => Self::Weekly,
-            _ => Self::Monthly,
+            "Monthly" | "monthly" => Self::Monthly,
+            _ => Self::Weekly,
         }
     }
 }
 
 impl Default for UpdateCheckInterval {
     fn default() -> Self {
-        Self::Monthly
+        Self::Weekly
     }
 }
 
@@ -551,7 +574,7 @@ pub struct UpdateConfig {
     /// Default: GitHub releases manifest URL.
     pub update_url: String,
     /// How often to check for updates.
-    /// Default: `Monthly`.
+    /// Default: `Weekly`.
     pub check_interval: UpdateCheckInterval,
     /// Unix timestamp (seconds) of the last successful update check.
     /// Default: `0` (never checked).
@@ -588,7 +611,7 @@ impl Default for UpdateConfig {
         Self {
             enabled: true,
             update_url: "https://raw.githubusercontent.com/cyberblob/SpamBayes_Rust/main/Outlook365/installer/version_manifest.json".to_string(),
-            check_interval: UpdateCheckInterval::Monthly,
+            check_interval: UpdateCheckInterval::Weekly,
             last_check_timestamp: 0,
             update_notified: false,
             latest_known_version: String::new(),
@@ -980,6 +1003,42 @@ impl AppConfig {
                 Err(_) => eprintln!("Warning: invalid value for [Filter] startup_scan_max_items: {v:?}, using default"),
             }
         }
+        if let Some(v) = get("Filter", "fast_batch_enabled") {
+            match parse_bool(&v) {
+                Some(b) => filter.fast_batch_enabled = b,
+                None => eprintln!("Warning: invalid value for [Filter] fast_batch_enabled: {v:?}, using default"),
+            }
+        }
+        if let Some(v) = get("Filter", "fast_batch_threshold") {
+            match v.trim().parse::<u32>() {
+                Ok(n) => filter.fast_batch_threshold = n,
+                Err(_) => eprintln!("Warning: invalid value for [Filter] fast_batch_threshold: {v:?}, using default"),
+            }
+        }
+        if let Some(v) = get("Filter", "fast_batch_size") {
+            match v.trim().parse::<u32>() {
+                Ok(n) if n >= 1 => filter.fast_batch_size = n,
+                _ => eprintln!("Warning: invalid value for [Filter] fast_batch_size: {v:?}, using default"),
+            }
+        }
+        if let Some(v) = get("Filter", "fast_batch_pause") {
+            match v.trim().parse::<f64>() {
+                Ok(f) if f.is_finite() && f >= 0.0 => filter.fast_batch_pause = f,
+                _ => eprintln!("Warning: invalid value for [Filter] fast_batch_pause: {v:?}, using default"),
+            }
+        }
+        if let Some(v) = get("Filter", "startup_settle_seconds") {
+            match v.trim().parse::<u32>() {
+                Ok(n) => filter.startup_settle_seconds = n,
+                Err(_) => eprintln!("Warning: invalid value for [Filter] startup_settle_seconds: {v:?}, using default"),
+            }
+        }
+        if let Some(v) = get("Filter", "startup_settle_max_minutes") {
+            match v.trim().parse::<u32>() {
+                Ok(n) if n >= 1 => filter.startup_settle_max_minutes = n,
+                _ => eprintln!("Warning: invalid value for [Filter] startup_settle_max_minutes: {v:?}, using default"),
+            }
+        }
     }
 
     fn load_filter_now_section(
@@ -1130,12 +1189,12 @@ impl AppConfig {
             }
         }
         if let Some(v) = get("Update", "check_interval_hours") {
-            // Legacy: old numeric hours value — always map to Monthly since we're
+            // Legacy: old numeric hours value — always map to the default (Weekly) since we're
             // moving away from frequent checks.
             if parse_u32(&v).is_none() {
                 eprintln!("Warning: invalid value for [Update] check_interval_hours: {v:?}, using default");
             }
-            // Intentionally ignore the numeric value — Monthly is the new default.
+            // Intentionally ignore the numeric value — Weekly is the new default.
         }
         if let Some(v) = get("Update", "check_interval") {
             update.check_interval = UpdateCheckInterval::from_ini_str(&v);
@@ -1316,6 +1375,24 @@ impl AppConfig {
         }
         if self.filter.startup_scan_max_items != defaults.filter.startup_scan_max_items {
             filter.insert("startup_scan_max_items".to_string(), self.filter.startup_scan_max_items.to_string());
+        }
+        if self.filter.fast_batch_enabled != defaults.filter.fast_batch_enabled {
+            filter.insert("fast_batch_enabled".to_string(), format_bool(self.filter.fast_batch_enabled).to_string());
+        }
+        if self.filter.fast_batch_threshold != defaults.filter.fast_batch_threshold {
+            filter.insert("fast_batch_threshold".to_string(), self.filter.fast_batch_threshold.to_string());
+        }
+        if self.filter.fast_batch_size != defaults.filter.fast_batch_size {
+            filter.insert("fast_batch_size".to_string(), self.filter.fast_batch_size.to_string());
+        }
+        if format!("{:.1}", self.filter.fast_batch_pause) != format!("{:.1}", defaults.filter.fast_batch_pause) {
+            filter.insert("fast_batch_pause".to_string(), format!("{:.1}", self.filter.fast_batch_pause));
+        }
+        if self.filter.startup_settle_seconds != defaults.filter.startup_settle_seconds {
+            filter.insert("startup_settle_seconds".to_string(), self.filter.startup_settle_seconds.to_string());
+        }
+        if self.filter.startup_settle_max_minutes != defaults.filter.startup_settle_max_minutes {
+            filter.insert("startup_settle_max_minutes".to_string(), self.filter.startup_settle_max_minutes.to_string());
         }
         if !filter.is_empty() {
             data.insert("Filter".to_string(), filter);
@@ -1563,6 +1640,12 @@ impl AppConfig {
         filter.insert("clear_exchange_scl".to_string(), format_bool(self.filter.clear_exchange_scl).to_string());
         filter.insert("timer_wait_for_sync".to_string(), format_bool(self.filter.timer_wait_for_sync).to_string());
         filter.insert("startup_scan_max_items".to_string(), self.filter.startup_scan_max_items.to_string());
+        filter.insert("fast_batch_enabled".to_string(), format_bool(self.filter.fast_batch_enabled).to_string());
+        filter.insert("fast_batch_threshold".to_string(), self.filter.fast_batch_threshold.to_string());
+        filter.insert("fast_batch_size".to_string(), self.filter.fast_batch_size.to_string());
+        filter.insert("fast_batch_pause".to_string(), format!("{:.1}", self.filter.fast_batch_pause));
+        filter.insert("startup_settle_seconds".to_string(), self.filter.startup_settle_seconds.to_string());
+        filter.insert("startup_settle_max_minutes".to_string(), self.filter.startup_settle_max_minutes.to_string());
         data.insert("Filter".to_string(), filter);
 
         // ── Filter_Now section ──

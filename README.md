@@ -2,7 +2,7 @@
 
 A native Rust implementation of the SpamBayes Outlook COM add-in. This is a ground-up rewrite of the original Python SpamBayes Outlook2000 plugin, compiled to standalone 64-bit and 32-bit DLLs that load directly into Microsoft Outlook without requiring a Python runtime.
 
-**Version:** 0.3.0-alpha.13
+**Version:** 0.3.0-alpha.14
 
 ## Overview
 
@@ -125,7 +125,7 @@ target/i686-pc-windows-msvc/release/spambayes_addin.dll       # COM DLL for 32-b
 target/x86_64-pc-windows-msvc/release/spambayes_manager.exe   # GTK4 Manager GUI
 target/x86_64-pc-windows-msvc/release/spambayes_clues.exe     # Show Clues viewer
 target/x86_64-pc-windows-msvc/release/spambayes_migrate.exe   # Python migration / rollback
-installer/output/SpamBayes_Outlook_Setup_0.3.0a13.exe           # Installer
+installer/output/SpamBayes_Outlook_Setup_0.3.0a14.exe           # Installer
 ```
 
 ### Key Dependencies
@@ -148,7 +148,7 @@ installer/output/SpamBayes_Outlook_Setup_0.3.0a13.exe           # Installer
 
 ### Via Installer (Recommended)
 
-Run `SpamBayes_Outlook_Setup_0.3.0a13.exe` as Administrator. The installer will:
+Run `SpamBayes_Outlook_Setup_0.3.0a14.exe` as Administrator. The installer will:
 1. Require Outlook to be closed (checks the Outlook mutex and the `OUTLOOK.EXE` process)
 2. Detect Outlook bitness, then install and register the matching DLL (`spambayes_addin.dll` for 64-bit, `spambayes_addin_x86.dll` for 32-bit). If bitness cannot be detected, both are registered
 3. Install the Manager, Clues viewer, migration tool, and GTK4 runtime to `C:\Program Files\SpamBayes\`
@@ -195,8 +195,16 @@ The config chain applies settings in order: **defaults -> global.ini -> profile.
 | `[Filter]` | `spam_threshold` | Score at/above which = spam (default: 90%) |
 | `[Filter]` | `unsure_threshold` | Score at/above which = unsure (default: 15%) |
 | `[Filter]` | `timer_enabled` | Background timer-based filtering |
-| `[Filter]` | `timer_start_delay` | Seconds before first timer fires |
-| `[Filter]` | `timer_interval` | Seconds between timer ticks |
+| `[Filter]` | `timer_start_delay` | Seconds before first timer fires (minimum 0.4) |
+| `[Filter]` | `timer_interval` | Seconds between timer ticks (minimum 0.4) |
+| `[Filter]` | `timer_wait_for_sync` | Hold processing until Send/Receive finishes (default: on) |
+| `[Filter]` | `startup_scan_max_items` | Newest existing items the startup scan checks per folder (0 = all) |
+| `[Filter]` | `startup_settle_seconds` | After sync, wait until watched folders are unchanged this long (default: 30, 0 = off) |
+| `[Filter]` | `startup_settle_max_minutes` | Upper limit on the settle wait (default: 15) |
+| `[Filter]` | `fast_batch_enabled` | Fast batch mode for very large folders (default: on) |
+| `[Filter]` | `fast_batch_threshold` | Folder item count that starts fast batch mode (default: 10000) |
+| `[Filter]` | `fast_batch_size` | Items per fast batch (default: 500) |
+| `[Filter]` | `fast_batch_pause` | Seconds between fast batches (default: 5.0) |
 | `[General]` | `cleanup_enabled` | Auto-delete old spam |
 | `[General]` | `cleanup_days` | Retention period for spam folder |
 | `[Calendar]` | `calendar_action` | Action for calendar spam (Prompt/Trash/Move) |
@@ -244,6 +252,16 @@ Classify: Score >= spam_threshold -> Spam
 Perform action: Move to spam/unsure folder, update statistics, play notification
 ```
 
+### Startup Scan of Existing Items
+
+On startup the add-in also checks items already in the watched folders. This runs on a timer so Outlook stays responsive:
+
+1. **Wait for Send/Receive.** With `timer_wait_for_sync` on, new mail is held until Outlook reports sync complete (or a timeout passes).
+2. **Settle wait.** Exchange cached mode can keep downloading a large folder after Send/Receive reports done. The scan waits until every watched folder's item count is unchanged for `startup_settle_seconds`. New mail restarts the wait. `startup_settle_max_minutes` starts the scan regardless.
+3. **Paced scan.** After `timer_start_delay`, the scan processes one item per `timer_interval`, newest first. Already-scored ham is skipped without using an interval.
+4. **Fast batch mode.** If a folder holds at least `fast_batch_threshold` items, the scan processes `fast_batch_size` items back to back (in short slices that yield to Outlook), then pauses `fast_batch_pause` seconds. Requires background filtering to be enabled.
+
+The delays are clamped to 0.4-60 seconds. A value of 0 used to turn pacing off, which could freeze Outlook on large folders. These settings are on the Manager's Advanced tab.
 ### Bounce-Back Handling
 
 When watching Exchange-managed folders like "Junk Email", Exchange may move messages back after SpamBayes moves them. The add-in detects these bounced messages by checking for existing score metadata and re-moves them to the correct destination without re-scoring.

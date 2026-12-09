@@ -771,6 +771,11 @@ unsafe fn handle_item_add(sink: &FolderItemsSink, mail_item: *mut c_void) {
         handle_spam_folder_add(sink, mail_item);
         return;
     }
+    // New mail in a watched folder means Outlook is still delivering:
+    // restart the startup-scan settle wait, if one is running.
+    if !sink.calendar_only {
+        crate::addin_core::note_settle_activity(&sink.folder_name);
+    }
 
     // ── Sync suppression gate ───────────────────────────────────────────────
     // When timer_wait_for_sync is enabled and sync hasn't completed yet,
@@ -2190,6 +2195,13 @@ pub unsafe fn setup_folder_hooks(
             f.use_cached_scores, f.save_spam_info, f.clear_exchange_scl,
             f.timer_wait_for_sync, s.config.calendar.calendar_filtering_enabled
         ));
+        log_pipe(&debug_path, &format!(
+            "CONFIG timer_enabled={} start_delay={:.1}s interval={:.1}s settle={}s settle_max={}min \
+             fast_batch={} fast_threshold={} fast_size={} fast_pause={:.1}s",
+            f.timer_enabled, f.timer_start_delay, f.timer_interval,
+            f.startup_settle_seconds, f.startup_settle_max_minutes,
+            f.fast_batch_enabled, f.fast_batch_threshold, f.fast_batch_size, f.fast_batch_pause
+        ));
         if let Ok(fe) = s.filter_engine.lock() {
             if let Ok(c) = fe.classifier().lock() {
                 log_pipe(&debug_path, &format!(
@@ -2347,6 +2359,9 @@ unsafe fn drain_sync_queue_inner() {
         log_debug_important(&debug_path, "drain_sync_queue: no queued messages to process");
         return;
     }
+    // Process the backlog on a timer (start delay, then one per interval)
+    // instead of in one blocking loop on the UI thread.
+    let Some(items) = defer_to_paced_queue(items) else { return };
 
     log_debug_important(&debug_path, &format!(
         "drain_sync_queue: processing {count} queued messages"
@@ -2372,6 +2387,463 @@ unsafe fn drain_sync_queue_inner() {
     log_debug_important(&debug_path, &format!(
         "drain_sync_queue: finished processing {count} messages"
     ));
+}
+
+// ─── Paced (timer-driven) backlog processing ────────────────────────────────
+//
+// The startup backlog (messages held while waiting for sync, plus the scan of
+// existing items) used to be processed in one tight loop on the Outlook UI
+// thread, which froze Outlook. It is now processed by a timer: wait
+// `timer_start_delay`, then handle ONE real item per `timer_interval`.
+// Items that need no work (already-scored ham) are skipped within a short
+// time budget and do not consume an interval.
+
+/// Cursor over one folder's Items collection for a paced startup scan.
+struct ScanCursor {
+    /// Items collection (AddRef'd by us; released when the scan ends).
+    items_ptr: *mut c_void,
+    folder_name: String,
+    state: Arc<Mutex<FolderHookState>>,
+    score_field: String,
+    use_cached_scores: bool,
+    /// Next 1-based index to examine (counts down).
+    next: i32,
+    /// Lowest 1-based index to examine.
+    first: i32,
+    processed: u32,
+    skipped: u32,
+    /// Fast batch mode: the folder held at least `fast_batch_threshold` items
+    /// when the scan started.
+    fast: bool,
+}
+
+// SAFETY: COM pointers are only touched on the STA thread.
+unsafe impl Send for ScanCursor {}
+
+#[derive(Default)]
+struct PacedState {
+    queue: std::collections::VecDeque<SyncPendingItem>,
+    scans: std::collections::VecDeque<ScanCursor>,
+    interval_ms: u32,
+    /// Real items processed so far in the current fast batch.
+    batch_done: u32,
+}
+
+static PACED: std::sync::LazyLock<Mutex<PacedState>> =
+    std::sync::LazyLock::new(|| Mutex::new(PacedState::default()));
+static PACED_TIMER: crate::addin_core::TimerSlot = crate::addin_core::TimerSlot::new();
+static PACED_ARMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static PACED_RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Smallest/largest delay (seconds) accepted for pacing, matching `timer.rs`.
+const PACED_MIN_SECS: f64 = 0.4;
+const PACED_MAX_SECS: f64 = 60.0;
+/// Max time one tick may spend skipping already-scored items.
+const PACED_SKIP_BUDGET_MS: u128 = 100;
+/// Re-arm delay after a tick that only skipped items.
+const PACED_SKIP_REARM_MS: u32 = 30;
+/// Max time one fast-batch tick may run before yielding to Outlook's message
+/// pump. A batch of N items is processed over as many slices as needed.
+const PACED_FAST_SLICE_MS: u128 = 250;
+
+/// Pacing for the startup scan. Unlike `paced_params`, this never turns
+/// pacing off: out-of-range delays are clamped and a disabled timer still
+/// paces with the configured (clamped) delays, so the scan never runs as one
+/// blocking loop. Returns `(start_ms, interval_ms, note)`, where `note`
+/// explains any adjustment for the log.
+fn scan_paced_params(f: &spambayes_config::FilterConfig) -> (u32, u32, Option<String>) {
+    let clamp = |v: f64| if v.is_finite() { v.clamp(PACED_MIN_SECS, PACED_MAX_SECS) } else { PACED_MIN_SECS };
+    let start = clamp(f.timer_start_delay);
+    let interval = clamp(f.timer_interval);
+    let mut notes = Vec::new();
+    if !f.timer_enabled {
+        notes.push("background filtering is off, pacing the scan anyway".to_string());
+    }
+    if (start - f.timer_start_delay).abs() > f64::EPSILON {
+        notes.push(format!("start delay {:.1}s out of range, using {start:.1}s", f.timer_start_delay));
+    }
+    if (interval - f.timer_interval).abs() > f64::EPSILON {
+        notes.push(format!("interval {:.1}s out of range, using {interval:.1}s", f.timer_interval));
+    }
+    let note = if notes.is_empty() { None } else { Some(notes.join("; ")) };
+    ((start * 1000.0) as u32, (interval * 1000.0) as u32, note)
+}
+
+/// Whether fast batch mode applies to a folder holding `count` items.
+/// Requires "Enable background filtering" (`timer_enabled`).
+fn fast_mode_applies(f: &spambayes_config::FilterConfig, count: i32) -> bool {
+    f.timer_enabled
+        && f.fast_batch_enabled
+        && f.fast_batch_size >= 1
+        && f.fast_batch_threshold > 0
+        && i64::from(count) >= i64::from(f.fast_batch_threshold)
+}
+
+/// Delay (ms) before the next fast tick, and whether the batch is complete.
+///
+/// A completed batch waits `pause_ms`; a slice that ended early re-arms
+/// quickly so the rest of the batch continues after Outlook handles messages.
+fn fast_next_delay_ms(batch_done: u32, batch_size: u32, pause_ms: u32, did_real_work: bool) -> (u32, bool) {
+    if did_real_work && batch_done >= batch_size {
+        (pause_ms, true)
+    } else {
+        (PACED_SKIP_REARM_MS, false)
+    }
+}
+
+/// Fast-batch parameters `(batch_size, pause_ms)` for the next tick, or `None`
+/// for normal pacing. Held-message queue items always use normal pacing.
+fn paced_fast_params() -> Option<(u32, u32)> {
+    let state = {
+        let p = PACED.lock().ok()?;
+        if !p.queue.is_empty() {
+            return None;
+        }
+        let c = p.scans.front()?;
+        if !c.fast {
+            return None;
+        }
+        Arc::clone(&c.state)
+    };
+    let st = state.lock().ok()?;
+    let f = &st.config.filter;
+    if !f.timer_enabled || !f.fast_batch_enabled || f.fast_batch_size < 1 {
+        return None;
+    }
+    Some((f.fast_batch_size, (f.fast_batch_pause.clamp(0.0, 3600.0) * 1000.0) as u32))
+}
+
+/// Returns `(start_delay_ms, interval_ms)` when paced processing is enabled
+/// and the configured delays are valid.
+fn paced_params(state: &Arc<Mutex<FolderHookState>>) -> Option<(u32, u32)> {
+    let st = state.lock().ok()?;
+    let f = &st.config.filter;
+    let ok = |v: f64| (PACED_MIN_SECS..=PACED_MAX_SECS).contains(&v);
+    if f.timer_enabled && ok(f.timer_start_delay) && ok(f.timer_interval) {
+        Some(((f.timer_start_delay * 1000.0) as u32, (f.timer_interval * 1000.0) as u32))
+    } else {
+        None
+    }
+}
+
+/// Apply a changed `timer_interval` to paced work that is already queued.
+///
+/// Called after the config is reloaded from disk so the new interval is used
+/// from the next tick, without waiting for a new batch to be queued.
+pub fn refresh_paced_interval(state: &Arc<Mutex<FolderHookState>>) {
+    let interval = paced_params(state).map(|(_, i)| i).or_else(|| {
+        // The startup scan is always paced, even when `paced_params` is off.
+        let scanning = PACED.lock().map_or(false, |p| !p.scans.is_empty());
+        if scanning {
+            state.lock().ok().map(|s| scan_paced_params(&s.config.filter).1)
+        } else {
+            None
+        }
+    });
+    if let Some(interval_ms) = interval {
+        if let Ok(mut p) = PACED.lock() {
+            if p.interval_ms != interval_ms {
+                log_pipe(&debug_log_path(), &format!(
+                    "PACED interval updated: {} ms -> {interval_ms} ms", p.interval_ms
+                ));
+                p.interval_ms = interval_ms;
+            }
+        }
+    }
+}/// Arm the pacing timer with the start delay unless it is already running.
+unsafe fn arm_paced_if_idle(start_delay_ms: u32) {
+    if !PACED_ARMED.swap(true, Ordering::SeqCst) {
+        PACED_TIMER.arm(start_delay_ms, Some(paced_timer_proc));
+    }
+}
+
+/// Hand drained sync-queue items to the paced processor.
+/// Returns the items back (`Some`) when pacing is disabled.
+unsafe fn defer_to_paced_queue(items: Vec<SyncPendingItem>) -> Option<Vec<SyncPendingItem>> {
+    let Some(first) = items.first() else { return Some(items) };
+    let Some((start_ms, interval_ms)) = paced_params(&first.state) else {
+        return Some(items);
+    };
+    let count = items.len();
+    if let Ok(mut p) = PACED.lock() {
+        p.interval_ms = interval_ms;
+        p.queue.extend(items);
+    }
+    log_pipe(&debug_log_path(), &format!(
+        "PACED {count} held message(s): start delay {start_ms} ms, then one per {interval_ms} ms"
+    ));
+    arm_paced_if_idle(start_ms);
+    None
+}
+
+/// Begin a paced scan of one folder. Returns false when pacing is disabled
+/// (caller then scans immediately).
+unsafe fn start_paced_scan(
+    items_ptr: *mut c_void,
+    folder_name: &str,
+    state: &Arc<Mutex<FolderHookState>>,
+    score_field: &str,
+    use_cached_scores: bool,
+    first: i32,
+    count: i32,
+) -> bool {
+    let Ok((start_ms, interval_ms, note, fast)) = state.lock().map(|s| {
+        let (a, b, n) = scan_paced_params(&s.config.filter);
+        (a, b, n, fast_mode_applies(&s.config.filter, count))
+    }) else {
+        return false;
+    };
+    if let Some(note) = note {
+        log_pipe(&debug_log_path(), &format!("PACED '{folder_name}': {note}"));
+    }
+    if fast {
+        let (size, pause) = state
+            .lock()
+            .map_or((0, 0.0), |s| (s.config.filter.fast_batch_size, s.config.filter.fast_batch_pause));
+        log_pipe(&debug_log_path(), &format!(
+            "FAST BATCH MODE for '{folder_name}': {count} items, {size} per batch, {pause:.1}s between batches"
+        ));
+    }
+    addref_dispatch(items_ptr);
+    if let Ok(mut p) = PACED.lock() {
+        p.interval_ms = interval_ms;
+        p.scans.push_back(ScanCursor {
+            items_ptr,
+            folder_name: folder_name.to_string(),
+            state: Arc::clone(state),
+            score_field: score_field.to_string(),
+            use_cached_scores,
+            next: count,
+            first,
+            processed: 0,
+            skipped: 0,
+            fast,
+        });
+    }
+    log_pipe(&debug_log_path(), &format!(
+        "PACED STARTUP SCAN '{folder_name}': start delay {start_ms} ms, then one item per {interval_ms} ms"
+    ));
+    arm_paced_if_idle(start_ms);
+    true
+}
+
+/// Stop paced processing and release everything it holds. Call before the
+/// folder hooks are disconnected.
+///
+/// # Safety
+/// Must be called from the COM STA thread.
+pub unsafe fn cancel_paced_work() {
+    PACED_TIMER.kill();
+    PACED_ARMED.store(false, Ordering::SeqCst);
+    let (queue, scans) = if let Ok(mut p) = PACED.lock() {
+        (std::mem::take(&mut p.queue), std::mem::take(&mut p.scans))
+    } else {
+        return;
+    };
+    for item in queue {
+        release_dispatch(item.mail_item);
+    }
+    for c in scans {
+        release_dispatch(c.items_ptr);
+    }
+}
+
+enum PacedStep {
+    Empty,
+    Queued(SyncPendingItem),
+    ScanItem {
+        items_ptr: *mut c_void,
+        index: i32,
+        folder_name: String,
+        state: Arc<Mutex<FolderHookState>>,
+        score_field: String,
+        use_cached_scores: bool,
+    },
+}
+
+unsafe fn next_paced_step() -> PacedStep {
+    let Ok(mut p) = PACED.lock() else { return PacedStep::Empty };
+    if let Some(item) = p.queue.pop_front() {
+        return PacedStep::Queued(item);
+    }
+    loop {
+        let Some(c) = p.scans.front_mut() else { return PacedStep::Empty };
+        if c.next < c.first {
+            if let Some(done) = p.scans.pop_front() {
+                log_pipe(&debug_log_path(), &format!(
+                    "STARTUP SCAN '{}' done: processed={}, skipped={} (already scored ham)",
+                    done.folder_name, done.processed, done.skipped
+                ));
+                release_dispatch(done.items_ptr);
+            }
+            continue;
+        }
+        let index = c.next;
+        c.next -= 1;
+        return PacedStep::ScanItem {
+            items_ptr: c.items_ptr,
+            index,
+            folder_name: c.folder_name.clone(),
+            state: Arc::clone(&c.state),
+            score_field: c.score_field.clone(),
+            use_cached_scores: c.use_cached_scores,
+        };
+    }
+}
+
+/// Examine one item of a paced scan. Returns true if it was sent through the
+/// filter (consumes an interval), false if skipped.
+unsafe fn scan_one_item(
+    items_ptr: *mut c_void,
+    index: i32,
+    folder_name: &str,
+    state: &Arc<Mutex<FolderHookState>>,
+    score_field: &str,
+    use_cached_scores: bool,
+) -> bool {
+    // Items.Item() returns an AddRef'd item that we own. It must be released
+    // on every path: each unreleased item keeps a message open in the MAPI
+    // session, and Exchange caps open messages per session. Past the cap,
+    // Outlook can still return Subject/MessageClass from the folder table,
+    // but sender, body and MIME reads fail ("SKIP no MIME content").
+    let item = get_items_item(items_ptr, index);
+    if item.is_null() {
+        return false;
+    }
+    if use_cached_scores && check_has_score(item, score_field) {
+        let unsure_threshold = state
+            .lock()
+            .map_or(f64::MAX, |s| s.config.filter.unsure_threshold);
+        if let Some(score) = get_score_value(item, score_field) {
+            if score < unsure_threshold {
+                release_dispatch(item);
+                return false; // already scored ham
+            }
+        }
+        // spam/unsure (or unreadable score): go through handle_item_add so the
+        // bounce-back logic can re-move it.
+    }
+    let temp_sink = FolderItemsSink {
+        vtbl: &raw const FOLDER_SINK_VTBL,
+        ref_count: AtomicU32::new(1),
+        state: Arc::clone(state),
+        folder_name: folder_name.to_string(),
+        calendar_only: false,
+        spam_watch: false,
+    };
+    // handle_item_add does not take ownership (it AddRefs anything it queues).
+    handle_item_add(&temp_sink, item);
+    release_dispatch(item);
+    true
+}
+
+unsafe extern "system" fn paced_timer_proc(
+    _hwnd: windows::Win32::Foundation::HWND,
+    _msg: u32,
+    id_event: usize,
+    _time: u32,
+) {
+    PACED_TIMER.fired(id_event);
+    PACED_ARMED.store(false, Ordering::SeqCst);
+
+    // Guard against re-entry from a message pump inside a COM call.
+    if PACED_RUNNING.swap(true, Ordering::SeqCst) {
+        PACED_ARMED.store(true, Ordering::SeqCst);
+        PACED_TIMER.arm(PACED_SKIP_REARM_MS, Some(paced_timer_proc));
+        return;
+    }
+
+    let started = std::time::Instant::now();
+    let mut did_real_work = false;
+    let mut more = true;
+    let fast = paced_fast_params();
+    let tick_budget_ms = if fast.is_some() { PACED_FAST_SLICE_MS } else { PACED_SKIP_BUDGET_MS };
+    loop {
+        match next_paced_step() {
+            PacedStep::Empty => {
+                more = false;
+                break;
+            }
+            PacedStep::Queued(item) => {
+                let temp_sink = FolderItemsSink {
+                    vtbl: &raw const FOLDER_SINK_VTBL,
+                    ref_count: AtomicU32::new(1),
+                    state: item.state,
+                    folder_name: item.folder_name,
+                    calendar_only: item.calendar_only,
+                    spam_watch: false,
+                };
+                handle_item_add(&temp_sink, item.mail_item);
+                release_dispatch(item.mail_item);
+                did_real_work = true;
+                break;
+            }
+            PacedStep::ScanItem { items_ptr, index, folder_name, state, score_field, use_cached_scores } => {
+                let real = scan_one_item(items_ptr, index, &folder_name, &state, &score_field, use_cached_scores);
+                if let Ok(mut p) = PACED.lock() {
+                    if let Some(c) = p.scans.front_mut() {
+                        if real { c.processed += 1; } else { c.skipped += 1; }
+                    }
+                }
+                if real {
+                    did_real_work = true;
+                    let Some((batch_size, _)) = fast else { break };
+                    // Fast mode: no delay between items. Stop when the batch
+                    // is full or the time slice is used up.
+                    let done = PACED.lock().map_or(batch_size, |mut p| {
+                        p.batch_done += 1;
+                        p.batch_done
+                    });
+                    if done >= batch_size {
+                        break;
+                    }
+                }
+                if started.elapsed().as_millis() >= tick_budget_ms {
+                    break;
+                }
+            }
+        }
+    }
+    PACED_RUNNING.store(false, Ordering::SeqCst);
+
+    if !more {
+        if let Ok(mut p) = PACED.lock() {
+            p.batch_done = 0;
+        }
+    }
+    if more {
+        let ms = if let Some((batch_size, pause_ms)) = fast {
+            let done = PACED.lock().map_or(0, |p| p.batch_done);
+            let (ms, batch_complete) = fast_next_delay_ms(done, batch_size, pause_ms, did_real_work);
+            if batch_complete {
+                if let Ok(mut p) = PACED.lock() {
+                    p.batch_done = 0;
+                }
+                log_pipe(&debug_log_path(), &format!(
+                    "FAST BATCH of {batch_size} complete in tick; next batch in {pause_ms} ms"
+                ));
+            }
+            ms
+        } else {
+            let interval = PACED.lock().map_or(2000, |p| p.interval_ms);
+            if did_real_work { interval } else { PACED_SKIP_REARM_MS }
+        };
+        PACED_ARMED.store(true, Ordering::SeqCst);
+        PACED_TIMER.arm(ms, Some(paced_timer_proc));
+    }
+}
+
+/// Item counts of the folders the startup scan covers (skips calendar-only
+/// and spam-watch hooks). `None` for a folder whose count can't be read.
+///
+/// # Safety
+/// Must be called from the COM STA thread.
+pub unsafe fn scan_folder_counts(hooks: &[FolderHook]) -> Vec<(String, Option<i32>)> {
+    hooks
+        .iter()
+        .filter(|h| !h.calendar_only && !h.spam_watch && !h.items_ptr.is_null())
+        .map(|h| (h.folder_name.clone(), get_items_count(h.items_ptr)))
+        .collect()
 }
 
 /// Returns the number of messages currently queued pending sync completion.
@@ -2502,6 +2974,11 @@ unsafe fn scan_folder_items(
     } else {
         (i64::from(count) - i64::from(max_items) + 1).max(1) as i32
     };
+    // Paced mode: a timer walks the folder (start delay, then one item per
+    // interval) so Outlook stays responsive.
+    if start_paced_scan(*items_ptr, folder_name, state, score_field, use_cached_scores, first, count) {
+        return;
+    }
     if first > 1 {
         log_pipe(debug_path, &format!(
             "STARTUP SCAN '{folder_name}' limited to newest {max_items} of {count} items"
@@ -2563,10 +3040,10 @@ unsafe fn scan_folder_items(
         handle_item_add(&temp_sink, item);
         processed += 1;
 
-        // Don't release item — handle_item_add doesn't AddRef it,
-        // and moving it invalidates the pointer anyway.
-        // But if it wasn't moved (ham), we should release.
-        // For safety, don't release — the Items collection owns it.
+        // Items.Item() returned a reference we own; release it even if the
+        // item was moved (Release on a moved item is valid). Leaking it keeps
+        // the message open and exhausts Exchange's per-session limit.
+        release_dispatch(item);
     }
 
     log_debug(debug_path, &format!(
@@ -4064,5 +4541,78 @@ mod cleanup_provider_tests {
         drop(null_msg);
         // Other tests do not create cleanup messages, so the delta is exact.
         assert_eq!(CLEANUP_RELEASE_COUNT.load(Ordering::SeqCst) - before, 1);
+    }
+}
+
+#[cfg(test)]
+mod fast_batch_tests {
+    use super::*;
+
+    #[test]
+    fn fast_mode_starts_at_threshold() {
+        let f = spambayes_config::FilterConfig::default();
+        assert!(!fast_mode_applies(&f, 9_999));
+        assert!(fast_mode_applies(&f, 10_000));
+        assert!(fast_mode_applies(&f, 79_000));
+    }
+
+    #[test]
+    fn fast_mode_respects_disable_and_zero_size() {
+        let mut f = spambayes_config::FilterConfig::default();
+        f.fast_batch_enabled = false;
+        assert!(!fast_mode_applies(&f, 50_000));
+        f.fast_batch_enabled = true;
+        f.fast_batch_size = 0;
+        assert!(!fast_mode_applies(&f, 50_000));
+    }
+
+    #[test]
+    fn fast_mode_requires_background_filtering() {
+        let mut f = spambayes_config::FilterConfig::default();
+        f.timer_enabled = false;
+        assert!(!fast_mode_applies(&f, 50_000));
+    }
+
+    #[test]
+    fn scan_pacing_clamps_zero_delays() {
+        let mut f = spambayes_config::FilterConfig::default();
+        f.timer_enabled = true;
+        f.timer_start_delay = 0.0;
+        f.timer_interval = 0.0;
+        let (start, interval, note) = scan_paced_params(&f);
+        assert_eq!((start, interval), (400, 400));
+        assert!(note.unwrap().contains("out of range"));
+    }
+
+    #[test]
+    fn scan_pacing_runs_when_timer_disabled() {
+        let mut f = spambayes_config::FilterConfig::default();
+        f.timer_enabled = false;
+        f.timer_start_delay = 2.0;
+        f.timer_interval = 1.0;
+        let (start, interval, note) = scan_paced_params(&f);
+        assert_eq!((start, interval), (2000, 1000));
+        assert!(note.unwrap().contains("background filtering is off"));
+    }
+
+    #[test]
+    fn settle_outcomes() {
+        use crate::addin_core::{settle_outcome, SettleOutcome};
+        use std::time::Duration;
+        let s = Duration::from_secs;
+        assert_eq!(settle_outcome(s(10), s(10), 30, 15), SettleOutcome::Wait);
+        assert_eq!(settle_outcome(s(30), s(400), 30, 15), SettleOutcome::Stable);
+        assert_eq!(settle_outcome(s(5), s(900), 30, 15), SettleOutcome::TimedOut);
+    }
+
+    #[test]
+    fn completed_batch_waits_for_pause() {
+        assert_eq!(fast_next_delay_ms(500, 500, 5000, true), (5000, true));
+    }
+
+    #[test]
+    fn partial_batch_continues_quickly() {
+        assert_eq!(fast_next_delay_ms(120, 500, 5000, true), (PACED_SKIP_REARM_MS, false));
+        assert_eq!(fast_next_delay_ms(0, 500, 5000, false), (PACED_SKIP_REARM_MS, false));
     }
 }

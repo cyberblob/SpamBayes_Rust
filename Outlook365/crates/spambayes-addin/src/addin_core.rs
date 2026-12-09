@@ -167,8 +167,147 @@ pub(crate) fn run_deferred_startup_scan() {
     let addin = GLOBAL_ADDIN_PTR.load(AtomicOrd::SeqCst);
     if !addin.is_null() {
         let addin = unsafe { &*addin };
-        addin.log_info("run_deferred_startup_scan: sync complete, scanning existing items");
-        addin.run_startup_scan();
+        addin.log_info("run_deferred_startup_scan: sync complete, waiting for watched folders to settle");
+        addin.begin_startup_scan();
+    }
+}
+
+// ─── Startup-scan settle wait ───────────────────────────────────────────────
+//
+// SyncEnd only reports the Send/Receive run. Exchange cached-mode download of
+// folder contents raises no event, so SyncEnd can arrive while a large folder
+// is still filling. Before the startup scan starts, wait until every watched
+// folder's item count stays unchanged for `startup_settle_seconds`
+// (hard limit `startup_settle_max_minutes`). New mail restarts the wait.
+
+/// How often the settle wait re-reads the folder counts.
+const SETTLE_POLL_MS: u32 = 5_000;
+
+pub(crate) static FOLDER_SETTLE_TIMER: TimerSlot = TimerSlot::new();
+
+struct SettleWait {
+    counts: Vec<(String, Option<i32>)>,
+    stable_since: std::time::Instant,
+    started: std::time::Instant,
+}
+
+static SETTLE: LazyLock<Mutex<Option<SettleWait>>> = LazyLock::new(|| Mutex::new(None));
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum SettleOutcome {
+    Wait,
+    Stable,
+    TimedOut,
+}
+
+/// Decide whether the settle wait is over.
+pub(crate) fn settle_outcome(
+    stable_for: std::time::Duration,
+    waited: std::time::Duration,
+    settle_secs: u32,
+    max_minutes: u32,
+) -> SettleOutcome {
+    if stable_for.as_secs() >= u64::from(settle_secs) {
+        SettleOutcome::Stable
+    } else if waited.as_secs() >= u64::from(max_minutes.max(1)) * 60 {
+        SettleOutcome::TimedOut
+    } else {
+        SettleOutcome::Wait
+    }
+}
+
+/// New mail arrived in a watched folder: restart the settle period.
+pub(crate) fn note_settle_activity(folder_name: &str) {
+    if let Ok(mut s) = SETTLE.lock() {
+        if let Some(w) = s.as_mut() {
+            w.stable_since = std::time::Instant::now();
+            crate::folder_sink::pipeline_log(&format!(
+                "SETTLE new item in '{folder_name}', restarting the stable period"
+            ));
+        }
+    }
+}
+
+/// Stop a pending settle wait (OnDisconnection).
+pub(crate) unsafe fn cancel_settle_wait() {
+    FOLDER_SETTLE_TIMER.kill();
+    if let Ok(mut s) = SETTLE.lock() {
+        *s = None;
+    }
+}
+
+fn format_counts(counts: &[(String, Option<i32>)]) -> String {
+    counts
+        .iter()
+        .map(|(n, c)| match c {
+            Some(c) => format!("'{n}' count={c}"),
+            None => format!("'{n}' count=?"),
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+unsafe extern "system" fn folder_settle_timer_proc(
+    _hwnd: windows::Win32::Foundation::HWND,
+    _msg: u32,
+    id_event: usize,
+    _dw_time: u32,
+) {
+    FOLDER_SETTLE_TIMER.fired(id_event);
+    let addin = GLOBAL_ADDIN_PTR.load(AtomicOrd::SeqCst);
+    if addin.is_null() {
+        return;
+    }
+    let addin = &*addin;
+    let (settle_secs, max_minutes) = addin.config.as_ref().map_or((30, 15), |c| {
+        (c.filter.startup_settle_seconds, c.filter.startup_settle_max_minutes)
+    });
+    let counts = crate::folder_sink::scan_folder_counts(&addin.folder_hooks);
+    let outcome = {
+        let Ok(mut guard) = SETTLE.lock() else { return };
+        let Some(w) = guard.as_mut() else { return };
+        let now = std::time::Instant::now();
+        if counts != w.counts {
+            crate::folder_sink::pipeline_log(&format!(
+                "SETTLE {} (changed, waiting {settle_secs}s for no change)",
+                format_counts(&counts)
+            ));
+            w.counts = counts;
+            w.stable_since = now;
+        } else {
+            crate::folder_sink::pipeline_log(&format!(
+                "SETTLE {} (stable for {}s of {settle_secs}s)",
+                format_counts(&w.counts),
+                w.stable_since.elapsed().as_secs()
+            ));
+        }
+        let outcome = settle_outcome(
+            w.stable_since.elapsed(),
+            w.started.elapsed(),
+            settle_secs,
+            max_minutes,
+        );
+        if outcome != SettleOutcome::Wait {
+            *guard = None;
+        }
+        outcome
+    };
+    match outcome {
+        SettleOutcome::Wait => {
+            FOLDER_SETTLE_TIMER.arm(SETTLE_POLL_MS, Some(folder_settle_timer_proc));
+        }
+        SettleOutcome::Stable => {
+            crate::folder_sink::pipeline_log(&format!(
+                "SETTLE watched folders unchanged for {settle_secs}s, starting startup scan"
+            ));
+            addin.run_startup_scan();
+        }
+        SettleOutcome::TimedOut => {
+            crate::folder_sink::pipeline_log(&format!(
+                "SETTLE folders still changing after {max_minutes} min limit, starting startup scan anyway"
+            ));
+            addin.run_startup_scan();
+        }
     }
 }
 
@@ -2203,6 +2342,11 @@ impl AddinCore {
             SYNC_TIMEOUT_TIMER.kill();
             SYNC_QUIET_TIMER.kill();
         }
+        // Stop the settle wait and paced backlog processing before the hooks go away.
+        unsafe {
+            cancel_settle_wait();
+            crate::folder_sink::cancel_paced_work();
+        }
         for hook in &mut self.folder_hooks {
             hook.disconnect();
         }
@@ -4144,6 +4288,10 @@ impl AddinCore {
             if let Ok(mut state) = state_arc.lock() {
                 state.config = new_config.clone();
                 self.log_info("reload_config_from_disk: FolderHookState updated");
+                drop(state);
+                // Use the new "delay between processing items" for paced work
+                // that is already queued.
+                crate::folder_sink::refresh_paced_interval(state_arc);
             } else {
                 self.log_error("reload_config_from_disk: FolderHookState lock poisoned");
             }
@@ -4557,11 +4705,43 @@ impl AddinCore {
         // it runs from run_deferred_startup_scan() once sync completes.
         if hook_count > 0 {
             if crate::sync_sink::is_sync_complete() {
-                self.run_startup_scan();
+                self.begin_startup_scan();
             } else {
                 STARTUP_SCAN_PENDING.store(true, AtomicOrd::SeqCst);
                 self.log_info("setup_folder_hooks: startup scan deferred until sync completes");
             }
+        }
+    }
+
+    /// Start the startup scan, first waiting for the watched folders to stop
+    /// changing when `timer_wait_for_sync` is on and `startup_settle_seconds`
+    /// is non-zero. Sync must already be complete.
+    fn begin_startup_scan(&self) {
+        let (wait, settle_secs, max_minutes) = self.config.as_ref().map_or((false, 0, 15), |c| {
+            (
+                c.filter.timer_wait_for_sync,
+                c.filter.startup_settle_seconds,
+                c.filter.startup_settle_max_minutes,
+            )
+        });
+        if !wait || settle_secs == 0 {
+            self.run_startup_scan();
+            return;
+        }
+        let counts = unsafe { crate::folder_sink::scan_folder_counts(&self.folder_hooks) };
+        if counts.is_empty() {
+            return;
+        }
+        crate::folder_sink::pipeline_log(&format!(
+            "SETTLE waiting for watched folders to stop changing ({settle_secs}s stable, max {max_minutes} min): {}",
+            format_counts(&counts)
+        ));
+        let now = std::time::Instant::now();
+        if let Ok(mut s) = SETTLE.lock() {
+            *s = Some(SettleWait { counts, stable_since: now, started: now });
+        }
+        unsafe {
+            FOLDER_SETTLE_TIMER.arm(SETTLE_POLL_MS, Some(folder_settle_timer_proc));
         }
     }
 

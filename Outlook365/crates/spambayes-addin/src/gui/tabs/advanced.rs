@@ -22,6 +22,10 @@ use std::rc::Rc;
 
 use spambayes_config::{AppConfig, UpdateCheckInterval};
 
+/// Smallest start delay / item interval the add-in accepts for pacing.
+/// Lower values used to turn pacing off silently.
+const TIMER_MIN_SECS: f64 = 0.4;
+
 // ─── AdvancedValues ──────────────────────────────────────────────────────────
 
 /// Values read from the Advanced tab for saving.
@@ -33,6 +37,12 @@ pub struct AdvancedValues {
     pub timer_interval: f64,
     pub timer_only_receive_folders: bool,
     pub startup_scan_max_items: u32,
+    pub startup_settle_seconds: u32,
+    pub startup_settle_max_minutes: u32,
+    pub fast_batch_enabled: bool,
+    pub fast_batch_threshold: u32,
+    pub fast_batch_size: u32,
+    pub fast_batch_pause: f64,
     pub verbose: u32,
     pub save_spam_info: bool,
     pub update_check_interval: UpdateCheckInterval,
@@ -68,6 +78,18 @@ pub struct AdvancedTab {
     pub only_receive_check: CheckButton,
     /// "Startup scan: newest items to check" entry (0 = all).
     pub startup_scan_limit_entry: Entry,
+    /// Seconds the watched folders must stay unchanged before the startup scan.
+    pub settle_entry: Entry,
+    /// Max minutes for the settle wait.
+    pub settle_max_entry: Entry,
+    /// "Fast batch processing" checkbox.
+    pub fast_enable_check: CheckButton,
+    /// Fast batch start threshold (items).
+    pub fast_threshold_entry: Entry,
+    /// Items per fast batch.
+    pub fast_size_entry: Entry,
+    /// Seconds between fast batches.
+    pub fast_pause_entry: Entry,
 
     // ─── Diagnostics values (stored from sub-dialog) ─────────────────────
     /// Current verbosity level (updated when diagnostics dialog saves).
@@ -125,6 +147,33 @@ impl AdvancedTab {
         wait_for_sync_check.set_sensitive(config.filter.timer_enabled);
         timer_box.append(&wait_for_sync_check);
 
+        // Settle wait: after sync, wait for watched folders to stop changing
+        let settle_row = GtkBox::new(Orientation::Horizontal, 8);
+        let settle_label = Label::new(Some("Then wait until folders unchanged for (s):"));
+        let settle_entry = Entry::new();
+        settle_entry.set_width_chars(5);
+        settle_entry.set_text(&config.filter.startup_settle_seconds.to_string());
+        let settle_max_label = Label::new(Some("Max wait (min):"));
+        let settle_max_entry = Entry::new();
+        settle_max_entry.set_width_chars(4);
+        settle_max_entry.set_text(&config.filter.startup_settle_max_minutes.to_string());
+        settle_row.set_tooltip_text(Some(
+            "Send/Receive can report finished while Exchange is still downloading a large \
+             folder. Before checking existing items, wait until every watched folder's item \
+             count stays the same for this many seconds (0 = don't wait). The max wait \
+             starts the check anyway if the folder never stops changing.",
+        ));
+        settle_row.append(&settle_label);
+        settle_row.append(&settle_entry);
+        settle_row.append(&settle_max_label);
+        settle_row.append(&settle_max_entry);
+        settle_row.set_sensitive(config.filter.timer_wait_for_sync);
+        timer_box.append(&settle_row);
+        {
+            let row = settle_row.clone();
+            wait_for_sync_check.connect_toggled(move |c| row.set_sensitive(c.is_active()));
+        }
+
         // Start delay row
         let start_delay_label = Label::new(Some("Processing start delay:"));
         start_delay_label.set_halign(Align::Start);
@@ -134,8 +183,8 @@ impl AdvancedTab {
         start_delay_row.set_valign(Align::Center);
 
         let start_delay_adj = Adjustment::new(
-            config.filter.timer_start_delay,
-            0.0,
+            config.filter.timer_start_delay.max(TIMER_MIN_SECS),
+            TIMER_MIN_SECS,
             60.0,
             0.5,
             5.0,
@@ -174,8 +223,8 @@ impl AdvancedTab {
         interval_row.set_valign(Align::Center);
 
         let interval_adj = Adjustment::new(
-            config.filter.timer_interval,
-            0.0,
+            config.filter.timer_interval.max(TIMER_MIN_SECS),
+            TIMER_MIN_SECS,
             60.0,
             0.5,
             5.0,
@@ -185,7 +234,8 @@ impl AdvancedTab {
         interval_scale.set_hexpand(true);
         interval_scale.set_digits(1);
         interval_scale.set_tooltip_text(Some(
-            "Delay between processing each message during background filtering.",
+            "Delay between processing each message during background filtering. \
+             Not used inside a fast batch (very large folders).",
         ));
 
         // Inhibit mouse scroll on the scale so scrolling the page doesn't change the value
@@ -228,6 +278,43 @@ impl AdvancedTab {
         scan_limit_row.append(&scan_limit_label);
         scan_limit_row.append(&startup_scan_limit_entry);
         timer_box.append(&scan_limit_row);
+
+        // Fast batch processing (very large folders)
+        let fast_enable_check = CheckButton::with_label("Fast batch processing for very large folders");
+        fast_enable_check.set_active(config.filter.fast_batch_enabled);
+        fast_enable_check.set_tooltip_text(Some(
+            "When a watched folder holds at least the threshold number of items, the \
+             startup scan processes a whole batch of items with no delay between them, \
+             then waits before the next batch. The delay between items does not apply \
+             inside a batch. Processing still waits for send/receive to finish.",
+        ));
+        timer_box.append(&fast_enable_check);
+
+        let fast_row = GtkBox::new(Orientation::Horizontal, 8);
+        let fast_threshold_label = Label::new(Some("Start at items:"));
+        let fast_threshold_entry = Entry::new();
+        fast_threshold_entry.set_width_chars(7);
+        fast_threshold_entry.set_text(&config.filter.fast_batch_threshold.to_string());
+        let fast_size_label = Label::new(Some("Batch size:"));
+        let fast_size_entry = Entry::new();
+        fast_size_entry.set_width_chars(6);
+        fast_size_entry.set_text(&config.filter.fast_batch_size.to_string());
+        let fast_pause_label = Label::new(Some("Pause between batches (s):"));
+        let fast_pause_entry = Entry::new();
+        fast_pause_entry.set_width_chars(5);
+        fast_pause_entry.set_text(&format!("{:.1}", config.filter.fast_batch_pause));
+        fast_row.append(&fast_threshold_label);
+        fast_row.append(&fast_threshold_entry);
+        fast_row.append(&fast_size_label);
+        fast_row.append(&fast_size_entry);
+        fast_row.append(&fast_pause_label);
+        fast_row.append(&fast_pause_entry);
+        fast_row.set_sensitive(config.filter.fast_batch_enabled);
+        timer_box.append(&fast_row);
+        {
+            let row = fast_row.clone();
+            fast_enable_check.connect_toggled(move |c| row.set_sensitive(c.is_active()));
+        }
 
         timer_frame.set_child(Some(&timer_box));
         content_box.append(&timer_frame);
@@ -289,7 +376,7 @@ impl AdvancedTab {
                     }
                     flag.set(true);
                     if let Ok(val) = e.text().parse::<f64>() {
-                        let clamped = val.clamp(0.0, 60.0);
+                        let clamped = val.clamp(TIMER_MIN_SECS, 60.0);
                         scale.set_value(clamped);
                         entry_clone.set_text(&format!("{:.1}", clamped));
                     }
@@ -309,7 +396,7 @@ impl AdvancedTab {
                     }
                     flag.set(true);
                     if let Ok(val) = entry_clone.text().parse::<f64>() {
-                        let clamped = val.clamp(0.0, 60.0);
+                        let clamped = val.clamp(TIMER_MIN_SECS, 60.0);
                         scale.set_value(clamped);
                         entry_clone.set_text(&format!("{:.1}", clamped));
                     }
@@ -348,7 +435,7 @@ impl AdvancedTab {
                     }
                     flag.set(true);
                     if let Ok(val) = e.text().parse::<f64>() {
-                        let clamped = val.clamp(0.0, 60.0);
+                        let clamped = val.clamp(TIMER_MIN_SECS, 60.0);
                         scale.set_value(clamped);
                         entry_clone.set_text(&format!("{:.1}", clamped));
                     }
@@ -368,7 +455,7 @@ impl AdvancedTab {
                     }
                     flag.set(true);
                     if let Ok(val) = entry_clone.text().parse::<f64>() {
-                        let clamped = val.clamp(0.0, 60.0);
+                        let clamped = val.clamp(TIMER_MIN_SECS, 60.0);
                         scale.set_value(clamped);
                         entry_clone.set_text(&format!("{:.1}", clamped));
                     }
@@ -514,6 +601,12 @@ impl AdvancedTab {
             interval_entry,
             only_receive_check,
             startup_scan_limit_entry,
+            settle_entry,
+            settle_max_entry,
+            fast_enable_check,
+            fast_threshold_entry,
+            fast_size_entry,
+            fast_pause_entry,
             verbose,
             save_spam_info,
             update_interval_dropdown,
@@ -539,6 +632,43 @@ impl AdvancedTab {
                 .trim()
                 .parse::<u32>()
                 .unwrap_or(0),
+            startup_settle_seconds: self
+                .settle_entry
+                .text()
+                .trim()
+                .parse::<u32>()
+                .unwrap_or(30),
+            startup_settle_max_minutes: self
+                .settle_max_entry
+                .text()
+                .trim()
+                .parse::<u32>()
+                .ok()
+                .filter(|n| *n >= 1)
+                .unwrap_or(15),
+            fast_batch_enabled: self.fast_enable_check.is_active(),
+            fast_batch_threshold: self
+                .fast_threshold_entry
+                .text()
+                .trim()
+                .parse::<u32>()
+                .unwrap_or(10_000),
+            fast_batch_size: self
+                .fast_size_entry
+                .text()
+                .trim()
+                .parse::<u32>()
+                .ok()
+                .filter(|n| *n >= 1)
+                .unwrap_or(500),
+            fast_batch_pause: self
+                .fast_pause_entry
+                .text()
+                .trim()
+                .parse::<f64>()
+                .ok()
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .unwrap_or(5.0),
             verbose: self.verbose.get(),
             save_spam_info: self.save_spam_info.get(),
             update_check_interval,
