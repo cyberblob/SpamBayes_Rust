@@ -270,9 +270,11 @@ impl RibbonExtensibility {
                     .and_then(|mut f| { use std::io::Write; writeln!(f, "RIBBON: LoadImage called with id={image_id:?}") });
 
                 if let Some(id) = image_id {
-                    let filename = match id.as_str() {
-                        "delete_as_spam" => "delete_as_spam.bmp",
-                        "recover_ham" => "recover_ham.bmp",
+                    // Images are alpha PNGs named <id>_<32|48|64>.png; pick the
+                    // size that matches the system DPI so they stay sharp.
+                    let base = match id.as_str() {
+                        "delete_as_spam" => "delete_as_spam",
+                        "recover_ham" => "recover_ham",
                         _ => {
                             let _ = std::fs::OpenOptions::new().append(true).open(&debug_path)
                                 .and_then(|mut f| { use std::io::Write; writeln!(f, "RIBBON: LoadImage unknown id: {id}") });
@@ -280,13 +282,14 @@ impl RibbonExtensibility {
                         }
                     };
 
+                    let filename = format!("{base}_{}.png", Self::ribbon_image_size());
                     // Find the images directory relative to the DLL location
-                    let image_path = Self::find_image_path(filename);
+                    let image_path = Self::find_image_path(&filename);
                     let _ = std::fs::OpenOptions::new().append(true).open(&debug_path)
                         .and_then(|mut f| { use std::io::Write; writeln!(f, "RIBBON: LoadImage path={image_path:?}") });
 
                     if let Some(path) = image_path {
-                        let picture = Self::load_picture_from_bmp(&path);
+                        let picture = Self::load_picture_from_png(&path);
                         let _ = std::fs::OpenOptions::new().append(true).open(&debug_path)
                             .and_then(|mut f| { use std::io::Write; writeln!(f, "RIBBON: LoadImage picture={:?}", picture.map(|p| p as usize)) });
 
@@ -434,45 +437,120 @@ impl RibbonExtensibility {
         path.rfind('\\').map(|pos| path[..pos].to_string())
     }
 
-    /// Load a BMP file and return an IPictureDisp pointer.
-    ///
-    /// Uses OleLoadPicturePath to load the bitmap as an IPictureDisp COM object.
-    unsafe fn load_picture_from_bmp(path: &std::path::Path) -> Option<*mut c_void> {
+    /// Ribbon image size in pixels for the current system DPI (32, 48 or 64).
+    fn ribbon_image_size() -> u32 {
         extern "system" {
-            fn OleLoadPicturePath(
-                sz_url_or_path: *const u16,
-                punk_caller: *mut c_void,
-                dw_reserved: u32,
-                clr_reserved: u32,
+            fn GetDpiForSystem() -> u32;
+        }
+        // SAFETY: GetDpiForSystem takes no arguments and has no preconditions.
+        let dpi = unsafe { GetDpiForSystem() };
+        match dpi {
+            0..=119 => 32,
+            120..=167 => 48,
+            _ => 64,
+        }
+    }
+
+    /// Load a PNG file (with alpha) and return an IPictureDisp pointer.
+    ///
+    /// GDI+ decodes the PNG into a 32-bit `HBITMAP` that keeps the alpha
+    /// channel, which `OleCreatePictureIndirect` wraps as an `IPictureDisp`
+    /// (the picture owns and frees the bitmap).
+    unsafe fn load_picture_from_png(path: &std::path::Path) -> Option<*mut c_void> {
+        #[repr(C)]
+        struct GdiplusStartupInput {
+            gdiplus_version: u32,
+            debug_event_callback: *mut c_void,
+            suppress_background_thread: i32,
+            suppress_external_codecs: i32,
+        }
+        // PICTDESC for PICTYPE_BITMAP. The real struct holds a union sized for
+        // the metafile variant, so pad to that size on 32-bit builds.
+        #[repr(C)]
+        struct PictDescBitmap {
+            cb_sizeof_struct: u32,
+            pic_type: u32,
+            hbitmap: *mut c_void,
+            hpal: *mut c_void,
+            #[cfg(target_pointer_width = "32")]
+            _pad: u32,
+        }
+        #[link(name = "gdiplus")]
+        extern "system" {
+            fn GdiplusStartup(
+                token: *mut usize,
+                input: *const GdiplusStartupInput,
+                output: *mut c_void,
+            ) -> i32;
+            fn GdipCreateBitmapFromFile(filename: *const u16, bitmap: *mut *mut c_void) -> i32;
+            fn GdipCreateHBITMAPFromBitmap(
+                bitmap: *mut c_void,
+                hbm_return: *mut *mut c_void,
+                background: u32,
+            ) -> i32;
+            fn GdipDisposeImage(image: *mut c_void) -> i32;
+        }
+        #[link(name = "oleaut32")]
+        extern "system" {
+            fn OleCreatePictureIndirect(
+                pict_desc: *const PictDescBitmap,
                 riid: *const GUID,
-                ppv_ret: *mut *mut c_void,
+                f_own: i32,
+                ppv: *mut *mut c_void,
             ) -> HRESULT;
         }
 
-        // IID_IDispatch — OleLoadPicturePath returns IPictureDisp through IDispatch QI
-        let iid_idispatch = GUID::from_u128(0x00020400_0000_0000_C000_000000000046);
+        // Start GDI+ once for the life of the process (the ribbon images are
+        // requested on demand and the DLL never shuts GDI+ down).
+        static GDIPLUS_TOKEN: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        let started = GDIPLUS_TOKEN.get_or_init(|| {
+            let input = GdiplusStartupInput {
+                gdiplus_version: 1,
+                debug_event_callback: std::ptr::null_mut(),
+                suppress_background_thread: 0,
+                suppress_external_codecs: 0,
+            };
+            let mut token = 0usize;
+            let status = GdiplusStartup(&raw mut token, &raw const input, std::ptr::null_mut());
+            if status == 0 { token } else { 0 }
+        });
+        if *started == 0 {
+            return None;
+        }
 
-        // Convert path to wide string (OleLoadPicturePath expects a file path or URL)
-        let path_str = path.to_string_lossy();
-        let wide_path: Vec<u16> = path_str.encode_utf16().chain(std::iter::once(0)).collect();
+        let wide_path: Vec<u16> = path
+            .to_string_lossy()
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut bitmap: *mut c_void = std::ptr::null_mut();
+        if GdipCreateBitmapFromFile(wide_path.as_ptr(), &raw mut bitmap) != 0 || bitmap.is_null() {
+            return None;
+        }
+        // Background ARGB 0x00000000: fully transparent, so alpha is preserved.
+        let mut hbitmap: *mut c_void = std::ptr::null_mut();
+        let status = GdipCreateHBITMAPFromBitmap(bitmap, &raw mut hbitmap, 0);
+        GdipDisposeImage(bitmap);
+        if status != 0 || hbitmap.is_null() {
+            return None;
+        }
 
+        let desc = PictDescBitmap {
+            cb_sizeof_struct: std::mem::size_of::<PictDescBitmap>() as u32,
+            pic_type: 1, // PICTYPE_BITMAP
+            hbitmap,
+            hpal: std::ptr::null_mut(),
+            #[cfg(target_pointer_width = "32")]
+            _pad: 0,
+        };
         let mut ppic: *mut c_void = std::ptr::null_mut();
-        let hr = OleLoadPicturePath(
-            wide_path.as_ptr(),
-            std::ptr::null_mut(),
-            0,
-            0,
-            &raw const iid_idispatch,
-            &raw mut ppic,
-        );
-
+        let hr = OleCreatePictureIndirect(&raw const desc, &IID_IDISPATCH, 1, &raw mut ppic);
         if hr.0 == 0 && !ppic.is_null() {
             Some(ppic)
         } else {
             None
         }
     }
-
     /// GetCustomUI vtable method (slot 7).
     /// Called by Outlook to retrieve the ribbon XML.
     unsafe extern "system" fn get_custom_ui(

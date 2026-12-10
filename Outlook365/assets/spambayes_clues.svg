@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <!-- SpamBayes Clues: the SpamBayes envelope under a magnifying lens. Mid-tone fills
+       with a light halo and a dark outline so it reads on light and dark backgrounds. -->
+  <defs>
+    <linearGradient id="env" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#7aa8dc"/>
+      <stop offset="1" stop-color="#3f6fb0"/>
+    </linearGradient>
+  </defs>
+  <rect x="14" y="34" width="196" height="140" rx="16" fill="#ffffff" fill-opacity="0.35" stroke="#ffffff" stroke-width="16"/>
+  <rect x="14" y="34" width="196" height="140" rx="16" fill="url(#env)" stroke="#1f2d3d" stroke-width="7"/>
+  <path d="M22 48 L112 116 L202 48" fill="none" stroke="#ffffff" stroke-opacity="0.9" stroke-width="12" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M22 48 L112 116 L202 48" fill="none" stroke="#1f2d3d" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- lens -->
+  <line x1="170" y1="170" x2="238" y2="238" stroke="#ffffff" stroke-width="30" stroke-linecap="round"/>
+  <line x1="170" y1="170" x2="238" y2="238" stroke="#1f2d3d" stroke-width="18" stroke-linecap="round"/>
+  <circle cx="140" cy="140" r="54" fill="#ffffff" fill-opacity="0.4" stroke="#ffffff" stroke-width="22"/>
+  <circle cx="140" cy="140" r="54" fill="none" stroke="#f2c14e" stroke-width="14"/>
+  <circle cx="140" cy="140" r="54" fill="none" stroke="#1f2d3d" stroke-width="5"/>
+</svg>

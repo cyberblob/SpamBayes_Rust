@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <!-- SpamBayes: envelope (mail) with a green shield/check badge (ham passes) and a
+       red "blocked" mark (spam filtered). Mid-tone fills with a light halo and a dark
+       outline so the icon reads on light and dark backgrounds. -->
+  <defs>
+    <linearGradient id="env" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#7aa8dc"/>
+      <stop offset="1" stop-color="#3f6fb0"/>
+    </linearGradient>
+    <linearGradient id="shield" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#4fb477"/>
+      <stop offset="1" stop-color="#2e8b57"/>
+    </linearGradient>
+    <linearGradient id="block" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#ee6a5e"/>
+      <stop offset="1" stop-color="#c8382d"/>
+    </linearGradient>
+  </defs>
+  <!-- envelope body -->
+  <rect x="14" y="52" width="196" height="140" rx="16" fill="#ffffff" fill-opacity="0.35" stroke="#ffffff" stroke-width="16"/>
+  <rect x="14" y="52" width="196" height="140" rx="16" fill="url(#env)" stroke="#1f2d3d" stroke-width="7"/>
+  <!-- flap -->
+  <path d="M22 66 L112 134 L202 66" fill="none" stroke="#ffffff" stroke-opacity="0.9" stroke-width="12" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M22 66 L112 134 L202 66" fill="none" stroke="#1f2d3d" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- blocked mark (top-right) -->
+  <circle cx="204" cy="56" r="36" fill="#ffffff"/>
+  <circle cx="204" cy="56" r="30" fill="url(#block)" stroke="#1f2d3d" stroke-width="6"/>
+  <line x1="190" y1="42" x2="218" y2="70" stroke="#ffffff" stroke-width="10" stroke-linecap="round"/>
+  <line x1="218" y1="42" x2="190" y2="70" stroke="#ffffff" stroke-width="10" stroke-linecap="round"/>
+  <!-- shield with check (bottom-right) -->
+  <path d="M170 134 L232 152 C232 196 208 226 170 244 C132 226 108 196 108 152 Z" fill="#ffffff" stroke="#ffffff" stroke-width="18" stroke-linejoin="round"/>
+  <path d="M170 134 L232 152 C232 196 208 226 170 244 C132 226 108 196 108 152 Z" fill="url(#shield)" stroke="#1f2d3d" stroke-width="7" stroke-linejoin="round"/>
+  <path d="M142 190 L162 210 L200 168" fill="none" stroke="#ffffff" stroke-width="14" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

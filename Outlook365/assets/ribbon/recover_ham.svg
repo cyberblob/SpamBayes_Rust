@@ -1,0 +1,5 @@
+<!-- SpamBayes ribbon button: smooth face with light halo and dark outline so it reads on light and dark themes. -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256"><defs><radialGradient id="f" cx="0.38" cy="0.3" r="0.8"><stop offset="0" stop-color="#8fe0a6"/><stop offset="1" stop-color="#2e9d5b"/></radialGradient></defs>
+<circle cx="128" cy="128" r="112" fill="#fff" fill-opacity="0.5" stroke="#fff" stroke-width="16"/>
+<circle cx="128" cy="128" r="112" fill="url(#f)" stroke="#1f2d3d" stroke-width="10"/>
+<circle cx="92" cy="104" r="13" fill="#1f2d3d"/><path d="M146 106 Q164 86 182 106" fill="none" stroke="#1f2d3d" stroke-width="14" stroke-linecap="round"/><path d="M78 148 Q128 208 178 148" fill="none" stroke="#1f2d3d" stroke-width="16" stroke-linecap="round"/></svg>

@@ -176,6 +176,8 @@ impl GtkRuntime {
             return;
         }
 
+        register_app_icons();
+
         // Signal the calling thread that initialization succeeded.
         if ready_tx.send(Ok(())).is_err() {
             // The caller dropped — no point continuing.
@@ -962,4 +964,18 @@ mod tests {
             _ => panic!("Expected ShowClues command"),
         }
     }
+}
+
+/// Registers the SpamBayes application icon with GTK.
+///
+/// Installed builds find `spambayes` through the bundled `share\icons\hicolor`
+/// folder (on `XDG_DATA_DIRS`). The source-tree `assets\icons` folder is added
+/// as well so development builds work. Must run on the GTK thread after
+/// `gtk4::init()`.
+fn register_app_icons() {
+    if let Some(display) = gtk4::gdk::Display::default() {
+        let theme = gtk4::IconTheme::for_display(&display);
+        theme.add_search_path(concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/icons"));
+    }
+    gtk4::Window::set_default_icon_name("spambayes");
 }

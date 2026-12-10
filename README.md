@@ -2,7 +2,7 @@
 
 A native Rust implementation of the SpamBayes Outlook COM add-in. This is a ground-up rewrite of the original Python SpamBayes Outlook2000 plugin, compiled to standalone 64-bit and 32-bit DLLs that load directly into Microsoft Outlook without requiring a Python runtime.
 
-**Version:** 0.3.0-alpha.14
+**Version:** 0.3.0-alpha.15
 
 ## Overview
 
@@ -125,7 +125,7 @@ target/i686-pc-windows-msvc/release/spambayes_addin.dll       # COM DLL for 32-b
 target/x86_64-pc-windows-msvc/release/spambayes_manager.exe   # GTK4 Manager GUI
 target/x86_64-pc-windows-msvc/release/spambayes_clues.exe     # Show Clues viewer
 target/x86_64-pc-windows-msvc/release/spambayes_migrate.exe   # Python migration / rollback
-installer/output/SpamBayes_Outlook_Setup_0.3.0a14.exe           # Installer
+installer/output/SpamBayes_Outlook_Setup_0.3.0a15.exe           # Installer
 ```
 
 ### Key Dependencies
@@ -148,7 +148,7 @@ installer/output/SpamBayes_Outlook_Setup_0.3.0a14.exe           # Installer
 
 ### Via Installer (Recommended)
 
-Run `SpamBayes_Outlook_Setup_0.3.0a14.exe` as Administrator. The installer will:
+Run `SpamBayes_Outlook_Setup_0.3.0a15.exe` as Administrator. The installer will:
 1. Require Outlook to be closed (checks the Outlook mutex and the `OUTLOOK.EXE` process)
 2. Detect Outlook bitness, then install and register the matching DLL (`spambayes_addin.dll` for 64-bit, `spambayes_addin_x86.dll` for 32-bit). If bitness cannot be detected, both are registered
 3. Install the Manager, Clues viewer, migration tool, and GTK4 runtime to `C:\Program Files\SpamBayes\`

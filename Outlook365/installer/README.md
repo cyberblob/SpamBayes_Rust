@@ -43,7 +43,7 @@ For a proper Windows Setup wizard with Add/Remove Programs integration:
    ```
    "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" installer\spambayes_outlook.iss
    ```
-3. Output: `installer\output\SpamBayes_Outlook_Setup_0.3.0a14.exe`
+3. Output: `installer\output\SpamBayes_Outlook_Setup_0.3.0a15.exe`
 
 The version lives in the workspace `Cargo.toml`, the `.iss` (`MyAppVersion` and `MyAppSemVer`) and `installer\version_manifest.json`. `scripts\bump_version.ps1` updates them together.
 

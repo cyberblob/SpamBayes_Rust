@@ -8,12 +8,12 @@
 ;   - Provides clean uninstall
 
 #define MyAppName "SpamBayes Outlook Add-in"
-#define MyAppVersion "0.3.0a14"
+#define MyAppVersion "0.3.0a15"
 ; Canonical SemVer string that matches the DLL's compiled-in CARGO_PKG_VERSION
 ; (env!("SPAMBAYES_VERSION")). Must be kept in sync with the workspace
 ; Cargo.toml `version` field. Used to stamp install_target_version into the
 ; user's INI so the add-in can detect a pending update that did not load.
-#define MyAppSemVer "0.3.0-alpha.14"
+#define MyAppSemVer "0.3.0-alpha.15"
 #define MyAppPublisher "SpamBayes Project"
 #define MyAppURL "https://github.com/cyberblob/SpamBayes_Rust"
 #define MyAppCopyright "Copyright (C) 2026 Douglas Farrell. Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0)."
@@ -41,6 +41,7 @@ MinVersion=10.0
 CloseApplications=yes
 CloseApplicationsFilter=OUTLOOK.EXE
 UninstallDisplayIcon={app}\spambayes.ico
+SetupIconFile=..\assets\spambayes.ico
 WizardStyle=modern
 SetupLogging=yes
 
@@ -84,14 +85,17 @@ Source: "..\gtk4-bundle\x64\share\*"; \
 Source: "..\gtk4-bundle\x64\lib\*"; \
     DestDir: "{app}\lib"; \
     Flags: ignoreversion recursesubdirs createallsubdirs skipifsourcedoesntexist
-; Toolbar button icons
-Source: "..\..\Outlook2000\images\delete_as_spam.bmp"; \
-    DestDir: "{app}\images"; Flags: ignoreversion
-Source: "..\..\Outlook2000\images\recover_ham.bmp"; \
-    DestDir: "{app}\images"; Flags: ignoreversion
+; Application icons: .ico for shortcuts/uninstaller, hicolor theme for GTK4 windows
+Source: "..\assets\spambayes.ico"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\assets\icons\hicolor\*"; DestDir: "{app}\share\icons\hicolor"; Flags: ignoreversion recursesubdirs createallsubdirs
+; Legacy CommandBar toolbar button images (toolbar.rs still loads these BMPs)
+Source: "..\..\Outlook2000\images\delete_as_spam.bmp"; DestDir: "{app}\images"; Flags: ignoreversion
+Source: "..\..\Outlook2000\images\recover_ham.bmp"; DestDir: "{app}\images"; Flags: ignoreversion
+; Ribbon button images (alpha PNGs at 32/48/64 px, chosen by system DPI)
+Source: "..\assets\ribbon\*.png"; DestDir: "{app}\images"; Flags: ignoreversion
 
 [Icons]
-Name: "{group}\SpamBayes Manager"; Filename: "{app}\spambayes_manager.exe"
+Name: "{group}\SpamBayes Manager"; Filename: "{app}\spambayes_manager.exe"; IconFilename: "{app}\spambayes.ico"
 Name: "{group}\Roll back to Python SpamBayes"; Filename: "{app}\spambayes_migrate.exe"; \
     Parameters: "rollback --pause"; Check: ShowRollbackShortcut
 Name: "{group}\Uninstall SpamBayes"; Filename: "{uninstallexe}"

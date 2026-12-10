@@ -52,6 +52,7 @@ impl CluesDialog {
             .resizable(true)
             .build();
 
+        window.set_icon_name(Some("spambayes_clues"));
         if let Some(parent_win) = parent {
             window.set_transient_for(Some(parent_win));
         }

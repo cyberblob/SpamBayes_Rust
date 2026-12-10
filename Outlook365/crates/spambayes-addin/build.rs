@@ -71,6 +71,17 @@ fn embed_version_resource(version: &str) {
         .unwrap_or(0);
 
     let mut res = winresource::WindowsResource::new();
+    // Application icon (resource id 1) shared by the DLL and the exe files.
+    let icon = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("assets")
+        .join("spambayes.ico");
+    if icon.is_file() {
+        res.set_icon_with_id(&icon.to_string_lossy(), "1");
+    } else {
+        println!("cargo:warning=icon not found at {}", icon.display());
+    }
     res.set_version_info(
         winresource::VersionInfo::FILEVERSION,
         (u64::from(major) << 48)
