@@ -175,14 +175,15 @@ Configuration uses a layered INI system stored in `%LOCALAPPDATA%\SpamBayes\`:
 
 | File | Purpose |
 |------|---------|
-| `global.ini` | Global settings (shared across profiles) |
-| `default.ini` | Profile-specific settings |
+| `default.ini` | Profile-specific settings (`<profile>.ini`; `default.ini` is the fallback) |
+| `default_bayes_customize.ini` | Optional hand-edited overrides for all profiles |
+| `<profile>_bayes_customize.ini` | Optional hand-edited overrides for one profile |
 | `spambayes.db` | Classifier token database |
 | `spambayes_msg.db` | Per-message metadata |
 | `spambayes_stats.json` | Lifetime statistics |
 | `addin_debug.log` | Debug log |
 
-The config chain applies settings in order: **defaults -> global.ini -> profile.ini** (sparse save — only non-default values are written).
+The config chain applies settings in order: **defaults -> default_bayes_customize.ini -> <profile>_bayes_customize.ini -> <profile>.ini** (falls back to `default.ini` if the profile file is missing) (sparse save — only non-default values are written).
 
 ### Key Settings
 
