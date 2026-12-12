@@ -310,8 +310,8 @@ The `verbose` setting (`[General] verbose`, or **Advanced > Diagnostics** in the
 
 | Level | Name | What is written |
 |-------|------|-----------------|
-| 0 | Quiet | One `OUTCOME` line per message that was acted on, written after the move result is known. Also the startup summary and anything that needs attention: `WARNING`, `HOOK FAILED`, `MOVE FAILED`, `CLASSIFY FAILED`, `ACTION SKIPPED`, `BOUNCE`, `CACHED`, `RECOVERY`, `MANUAL SPAM`. |
-| 1 | Normal | Level 0, plus the per-message trail: `PICKUP`, `CLASSIFY`, `ACTION`, `MOVE OK` or `MOVE FAILED`, `DONE`, `SKIP` reasons, `CONFIG`, `PACED`, `SETTLE`. The `OUTCOME` line is not written, since the trail already says the same thing. |
+| 0 | Quiet | One `OUTCOME` line per message that was acted on, written after the move result is known. Also the startup summary and anything that needs attention: `WARNING`, `HOOK FAILED`, `MOVE FAILED`, `CLASSIFY FAILED`, `ACTION SKIPPED`, `BOUNCE`, `CACHED`, `RECOVERY`, `MANUAL SPAM`, `SHOW CLUES`, and an `OUTCOME MANUAL` line per Spam/Not Spam button click. |
+| 1 | Normal | Level 0, plus the per-message trail: `PICKUP`, `CLASSIFY`, `ACTION`, `MOVE OK` or `MOVE FAILED`, `DONE`, `SKIP` reasons, `CONFIG`, `PACED`, `SETTLE`. Button clicks write `BUTTON SPAM` or `BUTTON NOT SPAM`, `TRAINED`, `MOVE OK` or `MOVE FAILED`, `DONE`. The `OUTCOME` line is not written, since the trail already says the same thing. |
 | 2 | Verbose | Everything: every `ItemAdd` event, subject and sender, scoring details, thresholds, content source, paced-scan steps, timer and sync state. |
 
 Level 0 example (a failed move reads `MOVE FAILED, left in place`):
@@ -326,6 +326,20 @@ Level 1 example:
 [15:30:45] [PIPE] ACTION configured for Spam: Move (destination set)
 [15:30:45] [PIPE] MOVE OK MailItem.Move succeeded
 [15:30:45] [PIPE] DONE 'Win a free iPhone!!!' -> Spam (87.34%)
+```
+
+Manual actions (the **Spam**, **Not Spam** and **Show Clues** buttons) are logged in `folder_monitor.log` too. At level 0, each button click writes one `OUTCOME MANUAL` line, and Show Clues writes a `SHOW CLUES` line:
+```
+[15:31:02] [PIPE] OUTCOME MANUAL Spam button -> trained as spam, moved: 'Cheap meds' from 'Bob'
+[15:31:10] [PIPE] SHOW CLUES 'Cheap meds' from 'Bob' -> Spam 99.12%
+```
+
+At level 1 and up, a button click writes the full trail instead of the `OUTCOME` line:
+```
+[15:31:02] [PIPE] BUTTON SPAM 'Cheap meds' from 'Bob'
+[15:31:02] [PIPE] TRAINED as spam (73 tokens)
+[15:31:02] [PIPE] MOVE OK MailItem.Move succeeded
+[15:31:02] [PIPE] DONE 'Cheap meds' -> Spam button, moved
 ```
 
 Level 2 adds lines such as `ItemAdd FIRED`, `Subject:`, `Sender:`, `Content source:`, `Spam threshold:` and `Processing COMPLETE`.

@@ -59,8 +59,6 @@ const TOOLBAR_TIMER_ID: usize = 0x5B01;
 /// Stored Application pointer for the button-click polling timer.
 static POLL_APP_PTR: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 
-/// Timer ID for button click polling.
-const BUTTON_POLL_TIMER_ID: usize = 0x5B02;
 
 /// Timer ID for deferred folder hook setup.
 const FOLDER_HOOK_TIMER_ID: usize = 0x5B03;
@@ -420,58 +418,6 @@ static FOLDER_ID_CACHE: LazyLock<Mutex<FolderIdCache>> = LazyLock::new(|| {
     })
 });
 
-/// Timer callback that polls CommandBars.ActionControl for button clicks.
-unsafe extern "system" fn button_poll_timer_proc(
-    _hwnd: windows::Win32::Foundation::HWND,
-    _msg: u32,
-    _id_event: usize,
-    _dw_time: u32,
-) {
-    use crate::com_invoke::dispatch_get;
-
-    let app_ptr = POLL_APP_PTR.load(AtomicOrd::SeqCst);
-    if app_ptr.is_null() {
-        return;
-    }
-
-    // Get Application.CommandBars.ActionControl
-    // ActionControl returns the button that was most recently clicked
-    let command_bars = match dispatch_get(app_ptr, "CommandBars") {
-        Ok(p) if !p.is_null() => p,
-        _ => return,
-    };
-
-    let action_ctrl = match dispatch_get(command_bars, "ActionControl") {
-        Ok(p) if !p.is_null() => p,
-        _ => return,
-    };
-
-    // Get the Tag of the clicked control
-    // We read Tag as a BSTR via IDispatch
-    let tag_dispid = match crate::com_invoke::dispatch_get_string(action_ctrl, "Tag") {
-        Some(tag) => tag,
-        None => return,
-    };
-
-    // Check if it's one of our buttons and handle it
-    match tag_dispid.as_str() {
-        "SpamBayesCommand.Manager" => {
-            // Reset ActionControl by setting it to empty (prevent re-triggering)
-            AddinCore::launch_manager();
-        }
-        "SpamBayesCommand.DeleteAsSpam" => {
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                AddinCore::train_selected_as_spam();
-            }));
-        }
-        "SpamBayesCommand.RecoverFromSpam" => {
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                AddinCore::train_selected_as_ham();
-            }));
-        }
-        _ => {}
-    }
-}
 
 /// Timer callback that creates the toolbar after OnStartupComplete returns.
 unsafe extern "system" fn toolbar_timer_proc(
@@ -529,24 +475,80 @@ unsafe extern "system" fn toolbar_timer_proc(
         return;
     }
 
-    let images_dir = AddinCore::get_data_directory().join("images");
-    let mut toolbar_mgr = crate::toolbar::ToolbarManager::new(app_ptr, images_dir);
+    let ribbon_loaded = !GLOBAL_RIBBON_UI.load(AtomicOrd::SeqCst).is_null();
+    let outcome = apply_startup_toolbar(
+        &POLL_APP_PTR,
+        app_ptr,
+        ribbon_loaded,
+        |p| crate::toolbar::ToolbarManager::remove_legacy_toolbar(p),
+        |p| {
+            let images_dir = AddinCore::get_data_directory().join("images");
+            crate::toolbar::ToolbarManager::new(p, images_dir)
+                .execute_setup()
+                .map_err(|e| e.to_string())
+        },
+    );
+    let _ = std::fs::OpenOptions::new().append(true).open(&debug_path)
+        .and_then(|mut f| { use std::io::Write; writeln!(f, "toolbar_timer_proc: {outcome:?}") });
+}
 
-    let result = toolbar_mgr.execute_setup();
-    match result {
-        Ok(()) => {
-            let _ = std::fs::OpenOptions::new().append(true).open(&debug_path)
-                .and_then(|mut f| { use std::io::Write; writeln!(f, "toolbar_timer_proc: SUCCESS") });
-            // Start button click polling timer
-            POLL_APP_PTR.store(app_ptr, AtomicOrd::SeqCst);
-            use windows::Win32::UI::WindowsAndMessaging::SetTimer;
-            SetTimer(HWND::default(), BUTTON_POLL_TIMER_ID, 200, Some(button_poll_timer_proc));
-        }
-        Err(e) => {
-            let _ = std::fs::OpenOptions::new().append(true).open(&debug_path)
-                .and_then(|mut f| { use std::io::Write; writeln!(f, "toolbar_timer_proc: FAILED: {e}") });
-        }
+/// Result of the startup toolbar decision in [`apply_startup_toolbar`].
+#[derive(Debug, PartialEq, Eq)]
+enum StartupToolbarOutcome {
+    /// Ribbon is loaded (licensed Outlook); the legacy toolbar is not created.
+    /// `removed` is true if a leftover persisted toolbar was deleted.
+    RibbonActive { removed: bool },
+    /// No ribbon (unlicensed Outlook); the toolbar fallback was created.
+    ToolbarCreated,
+    /// No ribbon and toolbar creation failed.
+    ToolbarFailed(String),
+}
+
+/// Publishes the Outlook Application pointer, then picks ribbon or toolbar.
+///
+/// The pointer is stored in `app_slot` before branching. Show Clues,
+/// Spam/Not Spam and folder lookups read it from `POLL_APP_PTR`, so it must
+/// be set whether or not the toolbar is created.
+fn apply_startup_toolbar(
+    app_slot: &AtomicPtr<c_void>,
+    app_ptr: *mut c_void,
+    ribbon_loaded: bool,
+    remove_toolbar: impl FnOnce(*mut c_void) -> bool,
+    create_toolbar: impl FnOnce(*mut c_void) -> Result<(), String>,
+) -> StartupToolbarOutcome {
+    app_slot.store(app_ptr, AtomicOrd::SeqCst);
+    if ribbon_loaded {
+        return StartupToolbarOutcome::RibbonActive { removed: remove_toolbar(app_ptr) };
     }
+    match create_toolbar(app_ptr) {
+        Ok(()) => StartupToolbarOutcome::ToolbarCreated,
+        Err(e) => StartupToolbarOutcome::ToolbarFailed(e),
+    }
+}
+
+/// Destination folder for the Spam / Not Spam buttons: the spam folder for
+/// Spam, the first watched folder for Not Spam. `None` leaves the message.
+fn train_destination(
+    filter: &spambayes_config::FilterConfig,
+    is_spam: bool,
+) -> Option<spambayes_config::FolderId> {
+    if is_spam {
+        filter.spam_folder_id.clone()
+    } else {
+        filter.watch_folder_ids.first().cloned()
+    }
+}
+/// Picks the Application pointer used by Show Clues and other commands:
+/// the `CoCreateInstance` pointer in `app_slot` if set, else `application`.
+fn resolve_app_ptr(
+    app_slot: &AtomicPtr<c_void>,
+    application: Option<*mut c_void>,
+) -> Option<*mut c_void> {
+    let p = app_slot.load(AtomicOrd::SeqCst);
+    if !p.is_null() {
+        return Some(p);
+    }
+    application.filter(|p| !p.is_null())
 }
 
 /// Timer callback that sets up folder hooks after OnStartupComplete returns.
@@ -607,14 +609,7 @@ unsafe extern "system" fn folder_switch_timer_proc(
 
     // Use POLL_APP_PTR (set by toolbar_timer_proc after CoCreateInstance) 
     // which is more reliable than the stored application pointer.
-    let app_ptr = if POLL_APP_PTR.load(AtomicOrd::SeqCst).is_null() {
-        match addin.application {
-            Some(p) if !p.is_null() => p,
-            _ => return,
-        }
-    } else {
-        POLL_APP_PTR.load(AtomicOrd::SeqCst)
-    };
+    let Some(app_ptr) = resolve_app_ptr(&POLL_APP_PTR, addin.application) else { return; };
 
     // Get Application.ActiveExplorer.CurrentFolder.EntryID
     let explorer = match dispatch_get(app_ptr, "ActiveExplorer") {
@@ -2820,17 +2815,10 @@ impl AddinCore {
             return;
         }
 
-        let app_ptr = if POLL_APP_PTR.load(AtomicOrd::SeqCst).is_null() {
-            match addin.application {
-                Some(p) if !p.is_null() => p,
-                _ => {
-                    let _ = std::fs::OpenOptions::new().create(true).append(true).open(&debug_path)
-                        .and_then(|mut f| { use std::io::Write; writeln!(f, "train_as_{label}: no application ptr") });
-                    return;
-                }
-            }
-        } else {
-            POLL_APP_PTR.load(AtomicOrd::SeqCst)
+        let Some(app_ptr) = resolve_app_ptr(&POLL_APP_PTR, addin.application) else {
+            let _ = std::fs::OpenOptions::new().create(true).append(true).open(&debug_path)
+                .and_then(|mut f| { use std::io::Write; writeln!(f, "train_as_{label}: no application ptr") });
+            return;
         };
 
         // Get Explorer and Selection
@@ -2873,12 +2861,7 @@ impl AddinCore {
                 Self::release_dispatch(explorer);
                 return;
             };
-            if is_spam {
-                config.filter.spam_folder_id.clone()
-            } else {
-                // For ham (Not Spam), move back to the first watch folder (inbox)
-                config.filter.watch_folder_ids.first().cloned()
-            }
+            train_destination(&config.filter, is_spam)
         };
 
         // Process each selected item in REVERSE order so that moving/removing
@@ -2895,6 +2878,18 @@ impl AddinCore {
                     continue;
                 }
             };
+
+            // folder_monitor.log trail for this manual action.
+            let pipe_subject = dispatch_get_string(item, "Subject")
+                .or_else(|| dispatch_get_string(item, "ConversationTopic"))
+                .unwrap_or_else(|| "<no subject>".to_string());
+            let pipe_sender = dispatch_get_string(item, "SenderName")
+                .unwrap_or_else(|| "<unknown>".to_string());
+            let button_tag = if is_spam { "SPAM" } else { "NOT SPAM" };
+            crate::folder_sink::pipeline_log(&format!(
+                "BUTTON {button_tag} '{pipe_subject}' from '{pipe_sender}'"
+            ));
+            let training_result: Result<(), String>;
 
             // Get MIME content for tokenization
             let content = crate::folder_sink::get_mime_content(item);
@@ -2936,6 +2931,16 @@ impl AddinCore {
                             .and_then(|mut f| { use std::io::Write; writeln!(f,
                                 "train_as_spam: rejected by training protection ({reason}), message stays in place"
                             ) });
+                        crate::folder_sink::pipeline_log(&format!(
+                            "DONE '{pipe_subject}' -> rejected by training protection ({reason}), left in place"
+                        ));
+                        crate::folder_sink::pipeline_outcome(&crate::folder_sink::button_outcome_text(
+                            true,
+                            Err(&format!("training protection: {reason}")),
+                            crate::folder_sink::ButtonMove::LeftInPlace,
+                            &pipe_subject,
+                            &pipe_sender,
+                        ));
                         addin.error_reporter.report_once(
                             RONI_REJECTED_HRESULT,
                             &format!(
@@ -2958,7 +2963,12 @@ impl AddinCore {
                     let tokens = tokenizer.tokenize(&message_bytes);
                     let _ = std::fs::OpenOptions::new().create(true).append(true).open(&debug_path)
                         .and_then(|mut f| { use std::io::Write; writeln!(f, "train_as_{}: {} tokens, training...", label, tokens.len()) });
+                    let n_tokens = tokens.len();
                     classifier.learn(tokens.into_iter(), is_spam);
+                    crate::folder_sink::pipeline_log(&format!(
+                        "TRAINED as {} ({n_tokens} tokens)", if is_spam { "spam" } else { "ham" }
+                    ));
+                    training_result = Ok(());
                     trained_count += 1;
                     if is_spam {
                         if let Some(engine) = &addin.training_engine {
@@ -2968,14 +2978,16 @@ impl AddinCore {
                 } else {
                     let _ = std::fs::OpenOptions::new().create(true).append(true).open(&debug_path)
                         .and_then(|mut f| { use std::io::Write; writeln!(f, "train_as_{label}: classifier lock failed") });
+                    training_result = Err("classifier lock failed".to_string());
                 }
             } else {
                 let _ = std::fs::OpenOptions::new().create(true).append(true).open(&debug_path)
                     .and_then(|mut f| { use std::io::Write; writeln!(f, "train_as_{label}: no classifier") });
+                training_result = Err("no classifier loaded".to_string());
             }
 
             // Move to destination folder (spam folder for spam, watch folder for ham)
-            if let Some(ref folder_id) = dest_folder_id {
+            let move_result = if let Some(ref folder_id) = dest_folder_id {
                 let _ = std::fs::OpenOptions::new().create(true).append(true).open(&debug_path)
                     .and_then(|mut f| { use std::io::Write; writeln!(f,
                         "train_as_{}: moving to folder (store={}, entry={}...)",
@@ -2988,16 +3000,44 @@ impl AddinCore {
                 // This is the Rust equivalent of Python's "train first, move second"
                 // pattern that prevents re-filtering.
                 crate::folder_sink::mark_as_user_moved(item, !is_spam);
-                crate::folder_sink::move_item_to_folder(
-                    item, folder_id, &debug_path,
+                // MOVE OK / MOVE FAILED go to folder_monitor.log with the button trail.
+                let moved = crate::folder_sink::move_item_to_folder(
+                    item, folder_id, &crate::folder_sink::pipeline_log_path(),
                 );
+                let _ = std::fs::OpenOptions::new().create(true).append(true).open(&debug_path)
+                    .and_then(|mut f| { use std::io::Write; writeln!(f, "train_as_{label}: move ok={moved}") });
+                if moved {
+                    crate::folder_sink::ButtonMove::Moved
+                } else {
+                    crate::folder_sink::ButtonMove::Failed
+                }
             } else {
                 let _ = std::fs::OpenOptions::new().create(true).append(true).open(&debug_path)
                     .and_then(|mut f| { use std::io::Write; writeln!(f,
                         "train_as_{label}: NO destination folder configured, message stays in place"
                     ) });
-            }
-
+                crate::folder_sink::pipeline_log(
+                    "WARNING button: no destination folder configured, message left in place",
+                );
+                crate::folder_sink::ButtonMove::NoDestination
+            };
+            let moved_text = match move_result {
+                crate::folder_sink::ButtonMove::Moved => "moved",
+                crate::folder_sink::ButtonMove::Failed => "MOVE FAILED, left in place",
+                crate::folder_sink::ButtonMove::NoDestination
+                | crate::folder_sink::ButtonMove::LeftInPlace => "left in place",
+            };
+            crate::folder_sink::pipeline_log(&format!(
+                "DONE '{pipe_subject}' -> {} button, {moved_text}",
+                if is_spam { "Spam" } else { "Not Spam" }
+            ));
+            crate::folder_sink::pipeline_outcome(&crate::folder_sink::button_outcome_text(
+                is_spam,
+                training_result.as_ref().map(|()| ()).map_err(String::as_str),
+                move_result,
+                &pipe_subject,
+                &pipe_sender,
+            ));
             Self::release_dispatch(item);
         }
 
@@ -3040,13 +3080,10 @@ impl AddinCore {
             let addin = &*GLOBAL_ADDIN_PTR.load(AtomicOrd::SeqCst);
 
             // Get Application pointer.
-            let app_ptr = if POLL_APP_PTR.load(AtomicOrd::SeqCst).is_null() {
-                match addin.application {
-                    Some(p) if !p.is_null() => p,
-                    _ => return,
-                }
-            } else {
-                POLL_APP_PTR.load(AtomicOrd::SeqCst)
+            let Some(app_ptr) = resolve_app_ptr(&POLL_APP_PTR, addin.application) else {
+                let _ = std::fs::OpenOptions::new().create(true).append(true).open(&debug_path)
+                    .and_then(|mut f| { use std::io::Write; writeln!(f, "show_clues: no Application pointer") });
+                return;
             };
 
             // Application.ActiveExplorer
@@ -3083,6 +3120,8 @@ impl AddinCore {
             // Get Subject (for display in the dialog title)
             let subject = dispatch_get_string(item, "Subject")
                 .unwrap_or_else(|| "(no subject)".to_string());
+            let sender = dispatch_get_string(item, "SenderName")
+                .unwrap_or_else(|| "<unknown>".to_string());
 
             // Get message content using the SAME approach as the filter:
             // 1. Try full MIME content (PR_MIME_CONTENT) — this is what the filter uses
@@ -3198,6 +3237,12 @@ impl AddinCore {
                             }
 
                             let result = classifier.spam_prob_with_evidence(tokens_vec.iter().cloned());
+                            crate::folder_sink::pipeline_log(&crate::folder_sink::show_clues_log_text(
+                                &subject,
+                                &sender,
+                                result.probability * 100.0,
+                                addin.config.as_ref().map(|c| (c.filter.spam_threshold, c.filter.unsure_threshold)),
+                            ));
 
                             let _ = std::fs::OpenOptions::new().create(true).append(true).open(&debug_path)
                                 .and_then(|mut f| { use std::io::Write; writeln!(f,
@@ -3877,11 +3922,7 @@ impl AddinCore {
 
         // Prefer POLL_APP_PTR (obtained via CoCreateInstance, more reliable)
         // Fall back to the stored application pointer from OnConnection
-        let app_ptr = if POLL_APP_PTR.load(AtomicOrd::SeqCst).is_null() {
-            addin.application?
-        } else {
-            POLL_APP_PTR.load(AtomicOrd::SeqCst)
-        };
+        let app_ptr = resolve_app_ptr(&POLL_APP_PTR, addin.application)?;
         if app_ptr.is_null() {
             let data_dir = std::env::var("LOCALAPPDATA").unwrap_or_default();
             let debug_path = format!("{data_dir}\\SpamBayes\\addin_debug.log");
@@ -3946,11 +3987,7 @@ impl AddinCore {
         use crate::com_invoke::{dispatch_get, dispatch_get_string};
 
         // Prefer POLL_APP_PTR (obtained via CoCreateInstance, more reliable)
-        let app_ptr = if POLL_APP_PTR.load(AtomicOrd::SeqCst).is_null() {
-            addin.application?
-        } else {
-            POLL_APP_PTR.load(AtomicOrd::SeqCst)
-        };
+        let app_ptr = resolve_app_ptr(&POLL_APP_PTR, addin.application)?;
         if app_ptr.is_null() { return None; }
 
         let explorer = dispatch_get(app_ptr, "ActiveExplorer").ok()?;
@@ -5018,6 +5055,128 @@ mod tests {
     use spambayes_core::classifier::Classifier;
     use spambayes_core::tokenizer::Tokenizer;
     use spambayes_core::ClassifierConfig;
+
+    // ─── Startup toolbar / Application pointer (Show Clues regression) ──
+
+    mod startup_toolbar_tests {
+        use super::super::{
+            apply_startup_toolbar, resolve_app_ptr, train_destination, StartupToolbarOutcome,
+        };
+        use std::cell::Cell;
+        use std::ffi::c_void;
+        use std::sync::atomic::{AtomicPtr, Ordering};
+
+        fn fake_app() -> *mut c_void {
+            0x1234_usize as *mut c_void
+        }
+
+        /// Regression: with the ribbon loaded, the toolbar is skipped, but the
+        /// Application pointer Show Clues reads must still be published.
+        #[test]
+        fn ribbon_active_publishes_app_ptr_for_show_clues() {
+            let slot = AtomicPtr::new(std::ptr::null_mut());
+            let created = Cell::new(false);
+            let outcome = apply_startup_toolbar(
+                &slot,
+                fake_app(),
+                true,
+                |_| true,
+                |_| {
+                    created.set(true);
+                    Ok(())
+                },
+            );
+            assert_eq!(outcome, StartupToolbarOutcome::RibbonActive { removed: true });
+            assert!(!created.get(), "toolbar must not be created when ribbon is loaded");
+            assert_eq!(slot.load(Ordering::SeqCst), fake_app());
+            // Show Clues resolves the published pointer even with no stored application.
+            assert_eq!(resolve_app_ptr(&slot, None), Some(fake_app()));
+        }
+
+        #[test]
+        fn no_ribbon_creates_toolbar_and_publishes_app_ptr() {
+            let slot = AtomicPtr::new(std::ptr::null_mut());
+            let removed = Cell::new(false);
+            let outcome = apply_startup_toolbar(
+                &slot,
+                fake_app(),
+                false,
+                |_| {
+                    removed.set(true);
+                    true
+                },
+                |_| Ok(()),
+            );
+            assert_eq!(outcome, StartupToolbarOutcome::ToolbarCreated);
+            assert!(!removed.get());
+            assert_eq!(resolve_app_ptr(&slot, None), Some(fake_app()));
+        }
+
+        #[test]
+        fn toolbar_failure_still_publishes_app_ptr() {
+            let slot = AtomicPtr::new(std::ptr::null_mut());
+            let outcome =
+                apply_startup_toolbar(&slot, fake_app(), false, |_| false, |_| Err("boom".into()));
+            assert_eq!(outcome, StartupToolbarOutcome::ToolbarFailed("boom".into()));
+            assert_eq!(slot.load(Ordering::SeqCst), fake_app());
+        }
+
+        /// Spam and Not Spam both go through `train_selected`, which must find
+        /// the Application pointer once the ribbon is active (no toolbar built).
+        #[test]
+        fn spam_and_not_spam_resolve_app_ptr_in_ribbon_mode() {
+            let slot = AtomicPtr::new(std::ptr::null_mut());
+            // Before startup the stored application is unusable here.
+            assert_eq!(resolve_app_ptr(&slot, None), None);
+            apply_startup_toolbar(&slot, fake_app(), true, |_| false, |_| Ok(()));
+            for _button in ["Spam", "Not Spam"] {
+                assert_eq!(resolve_app_ptr(&slot, None), Some(fake_app()));
+            }
+        }
+
+        fn folder(entry: &str) -> spambayes_config::FolderId {
+            spambayes_config::FolderId::new(
+                spambayes_config::StoreId::new("STORE"),
+                spambayes_config::EntryId::new(entry),
+            )
+        }
+
+        #[test]
+        fn spam_button_moves_to_spam_folder() {
+            let mut filter = spambayes_config::FilterConfig::default();
+            filter.spam_folder_id = Some(folder("SPAM"));
+            filter.watch_folder_ids = vec![folder("WATCH")];
+            assert_eq!(train_destination(&filter, true), Some(folder("SPAM")));
+        }
+
+        #[test]
+        fn not_spam_button_moves_to_first_watch_folder() {
+            let mut filter = spambayes_config::FilterConfig::default();
+            filter.spam_folder_id = Some(folder("SPAM"));
+            filter.watch_folder_ids = vec![folder("WATCH1"), folder("WATCH2")];
+            assert_eq!(train_destination(&filter, false), Some(folder("WATCH1")));
+        }
+
+        #[test]
+        fn unconfigured_folders_leave_message_in_place() {
+            let filter = spambayes_config::FilterConfig {
+                spam_folder_id: None,
+                watch_folder_ids: Vec::new(),
+                ..spambayes_config::FilterConfig::default()
+            };
+            assert_eq!(train_destination(&filter, true), None);
+            assert_eq!(train_destination(&filter, false), None);
+        }
+
+        #[test]
+        fn resolve_app_ptr_falls_back_to_application() {
+            let slot = AtomicPtr::new(std::ptr::null_mut());
+            let app = 0x5678_usize as *mut c_void;
+            assert_eq!(resolve_app_ptr(&slot, Some(app)), Some(app));
+            assert_eq!(resolve_app_ptr(&slot, Some(std::ptr::null_mut())), None);
+            assert_eq!(resolve_app_ptr(&slot, None), None);
+        }
+    }
 
     // ─── Cleanup overlap guard (task 3.4) ────────────────────────────────
 

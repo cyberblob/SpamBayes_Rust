@@ -439,6 +439,9 @@ const IID_COMMANDBAR_BUTTON_EVENTS: GUID = GUID::from_u128(
     0x000C033E_0000_0000_C000_000000000046,
 );
 
+const IID_COMMANDBAR_BUTTON_EVENTS_OFFICE: GUID = GUID::from_u128(
+    0x000C0351_0000_0000_C000_000000000046,
+);
 /// IConnectionPointContainer vtable (extends IUnknown)
 #[repr(C)]
 struct IConnectionPointContainerVtbl {
@@ -485,7 +488,11 @@ unsafe extern "system" fn button_sink_qi(this: *mut c_void, riid: *const GUID, p
     let iid = &*riid;
     let iid_iunknown = GUID::from_u128(0x00000000_0000_0000_C000_000000000046);
     let iid_idispatch = GUID::from_u128(0x00020400_0000_0000_C000_000000000046);
-    if *iid == iid_iunknown || *iid == iid_idispatch || *iid == IID_COMMANDBAR_BUTTON_EVENTS {
+    if *iid == iid_iunknown
+        || *iid == iid_idispatch
+        || *iid == IID_COMMANDBAR_BUTTON_EVENTS
+        || *iid == IID_COMMANDBAR_BUTTON_EVENTS_OFFICE
+    {
         *ppv = this;
         button_sink_add_ref(this);
         HRESULT(0)
@@ -561,7 +568,12 @@ pub unsafe fn advise_button_click(button_ptr: *mut c_void, callback: fn()) -> Op
     // FindConnectionPoint for _CommandBarButtonEvents
     let cpc_vtbl = *(cpc_ptr as *const *const IConnectionPointContainerVtbl);
     let mut cp_ptr: *mut c_void = ptr::null_mut();
-    let hr = ((*cpc_vtbl).find_connection_point)(cpc_ptr, &IID_COMMANDBAR_BUTTON_EVENTS, &raw mut cp_ptr);
+    let mut hr = ((*cpc_vtbl).find_connection_point)(cpc_ptr, &IID_COMMANDBAR_BUTTON_EVENTS, &raw mut cp_ptr);
+    if hr.0 != 0 || cp_ptr.is_null() {
+        // Office's _CommandBarButtonEvents IID: {000C0351-0000-0000-C000-000000000046}
+        cp_ptr = ptr::null_mut();
+        hr = ((*cpc_vtbl).find_connection_point)(cpc_ptr, &IID_COMMANDBAR_BUTTON_EVENTS_OFFICE, &raw mut cp_ptr);
+    }
     // Release CPC
     let release: unsafe extern "system" fn(*mut c_void) -> u32 = std::mem::transmute((*cpc_vtbl).release);
     release(cpc_ptr);

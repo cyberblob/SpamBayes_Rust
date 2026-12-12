@@ -3614,7 +3614,7 @@ fn pipe_line_shown_at_level_0(msg: &str) -> bool {
     const PREFIXES: &[&str] = &[
         "OUTCOME", "STARTUP build=", "STARTUP NOT WATCHING", "HOOKS ACTIVE", "CLASSIFIER", "WARNING",
         "HOOK FAILED", "MOVE FAILED", "CLASSIFY FAILED", "ACTION SKIPPED",
-        "BOUNCE", "CACHED", "RECOVERY", "MANUAL SPAM", "COM ",
+        "BOUNCE", "CACHED", "RECOVERY", "MANUAL SPAM", "COM ", "SHOW CLUES",
     ];
     PREFIXES.iter().any(|p| msg.starts_with(p))
 }
@@ -3631,6 +3631,67 @@ fn log_outcome(path: &str, msg: &str) {
 /// Public entry point for other modules to write a `[PIPE]` line.
 pub fn pipeline_log(msg: &str) {
     log_pipe(&debug_log_path(), msg);
+}
+
+/// Path of `folder_monitor.log`, for callers that pass a log path through
+/// (e.g. the Spam/Not Spam buttons calling [`move_item_to_folder`]).
+pub fn pipeline_log_path() -> String {
+    debug_log_path()
+}
+
+/// Public entry point for the single verbosity-0 `OUTCOME` line.
+pub fn pipeline_outcome(msg: &str) {
+    log_outcome(&debug_log_path(), msg);
+}
+
+/// Text of the `SHOW CLUES` line (shown at every verbosity level).
+/// `thresholds` is `(spam, unsure)` in percent; `None` omits the class.
+pub fn show_clues_log_text(
+    subject: &str,
+    sender: &str,
+    score_pct: f64,
+    thresholds: Option<(f64, f64)>,
+) -> String {
+    let class = match thresholds {
+        Some((spam, _)) if score_pct >= spam => "Spam ",
+        Some((_, unsure)) if score_pct >= unsure => "Unsure ",
+        Some(_) => "Ham ",
+        None => "",
+    };
+    format!("SHOW CLUES '{subject}' from '{sender}' -> {class}{score_pct:.2}%")
+}
+
+/// Move result of a Spam/Not Spam button click, for [`button_outcome_text`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ButtonMove {
+    Moved,
+    Failed,
+    NoDestination,
+    /// Deliberately not moved (e.g. rejected by training protection).
+    LeftInPlace,
+}
+
+/// Text of the verbosity-0 `OUTCOME MANUAL ...` line for a button click.
+/// `training` is `Err(reason)` when the message was not learned.
+pub fn button_outcome_text(
+    is_spam: bool,
+    training: Result<(), &str>,
+    moved: ButtonMove,
+    subject: &str,
+    sender: &str,
+) -> String {
+    let button = if is_spam { "Spam" } else { "Not Spam" };
+    let trained = match training {
+        Ok(()) => format!("trained as {}", if is_spam { "spam" } else { "ham" }),
+        Err(reason) => format!("NOT trained ({reason})"),
+    };
+    let moved = match moved {
+        ButtonMove::Moved => "moved",
+        ButtonMove::Failed => "MOVE FAILED, left in place",
+        ButtonMove::NoDestination => "NOT MOVED (no destination folder configured)",
+        ButtonMove::LeftInPlace => "left in place",
+    };
+    format!("MANUAL {button} button -> {trained}, {moved}: '{subject}' from '{sender}'")
 }
 
 /// Log an important message (errors, lifecycle events) to folder_monitor.log.
@@ -4605,12 +4666,44 @@ mod cleanup_provider_tests {
 mod fast_batch_tests {
     use super::*;
     #[test]
+    fn button_outcome_text_covers_spam_and_not_spam() {
+        assert_eq!(
+            button_outcome_text(true, Ok(()), ButtonMove::Moved, "Win", "Bob"),
+            "MANUAL Spam button -> trained as spam, moved: 'Win' from 'Bob'"
+        );
+        assert_eq!(
+            button_outcome_text(false, Ok(()), ButtonMove::Failed, "Hi", "Ann"),
+            "MANUAL Not Spam button -> trained as ham, MOVE FAILED, left in place: 'Hi' from 'Ann'"
+        );
+        assert_eq!(
+            button_outcome_text(true, Err("training protection: x"), ButtonMove::NoDestination, "S", "T"),
+            "MANUAL Spam button -> NOT trained (training protection: x), \
+             NOT MOVED (no destination folder configured): 'S' from 'T'"
+        );
+    }
+
+    #[test]
+    fn show_clues_log_text_names_class_from_thresholds() {
+        let t = Some((90.0, 15.0));
+        assert_eq!(show_clues_log_text("A", "B", 99.5, t), "SHOW CLUES 'A' from 'B' -> Spam 99.50%");
+        assert_eq!(show_clues_log_text("A", "B", 50.0, t), "SHOW CLUES 'A' from 'B' -> Unsure 50.00%");
+        assert_eq!(show_clues_log_text("A", "B", 1.0, t), "SHOW CLUES 'A' from 'B' -> Ham 1.00%");
+        assert_eq!(show_clues_log_text("A", "B", 1.0, None), "SHOW CLUES 'A' from 'B' -> 1.00%");
+        assert!(pipe_line_shown_at_level_0(&show_clues_log_text("A", "B", 1.0, t)));
+    }
+
+    #[test]
     fn level_0_keeps_failures_and_hides_the_trail() {
         assert!(pipe_line_shown_at_level_0("MOVE FAILED cannot resolve MailItem.Move"));
         assert!(pipe_line_shown_at_level_0("OUTCOME Spam 100.00% -> moved: 'x'"));
         assert!(!pipe_line_shown_at_level_0("PICKUP folder='Inbox'"));
         assert!(!pipe_line_shown_at_level_0("MOVE OK MailItem.Move succeeded"));
         assert!(!pipe_line_shown_at_level_0("DONE 'x' -> Spam (100.00%)"));
+        // Manual actions: button trail is level 1+, its OUTCOME and Show Clues show at 0.
+        assert!(!pipe_line_shown_at_level_0("BUTTON SPAM 'x' from 'y'"));
+        assert!(!pipe_line_shown_at_level_0("TRAINED as spam (10 tokens)"));
+        assert!(pipe_line_shown_at_level_0("OUTCOME MANUAL Spam button -> trained as spam, moved: 'x' from 'y'"));
+        assert!(pipe_line_shown_at_level_0("SHOW CLUES 'x' from 'y' -> Spam 99.00%"));
     }
 
     #[test]

@@ -217,6 +217,36 @@ impl ToolbarManager {
         &self.images_dir
     }
 
+    /// Deletes the legacy persistent "SpamBayes" CommandBar toolbar (shown as
+    /// "Custom Toolbars" on the Add-ins tab) left behind by older versions.
+    /// Returns `true` if a toolbar was deleted.
+    ///
+    /// # Safety
+    ///
+    /// `application` must be a valid Outlook.Application `IDispatch` pointer.
+    #[cfg(target_os = "windows")]
+    pub unsafe fn remove_legacy_toolbar(application: *mut c_void) -> bool {
+        use crate::com_invoke::{dispatch_get, dispatch_invoke_method, VariantArg};
+        if application.is_null() {
+            return false;
+        }
+        let Ok(explorer) = dispatch_get(application, "ActiveExplorer") else { return false };
+        if explorer.is_null() {
+            return false;
+        }
+        let Ok(bars) = dispatch_get(explorer, "CommandBars") else { return false };
+        if bars.is_null() {
+            return false;
+        }
+        let Ok(bar) = dispatch_invoke_method(bars, "Item", &[VariantArg::BStr(TOOLBAR_NAME)]) else {
+            return false;
+        };
+        if bar.is_null() {
+            return false;
+        }
+        dispatch_invoke_method(bar, "Delete", &[]).is_ok()
+    }
+
     /// Execute the toolbar setup against the Outlook COM object model.
     ///
     /// This method performs the actual COM `IDispatch::Invoke` calls to create
@@ -278,7 +308,9 @@ impl ToolbarManager {
         let _ = std::fs::OpenOptions::new().append(true).open(&debug_path)
             .and_then(|mut f| { use std::io::Write; writeln!(f, "toolbar: got CommandBars={command_bars:?}") });
 
-        // 3. Try to find existing "SpamBayes" toolbar, or create one
+        // 3. Delete any persisted copy from an earlier session (its buttons
+        // would have no click sinks), then create a fresh toolbar.
+        let _ = Self::remove_legacy_toolbar(self.application);
         let toolbar = dispatch_invoke_method(
             command_bars,
             "Add",
@@ -325,6 +357,12 @@ impl ToolbarManager {
                 VariantArg::BStr("Move selected message to Spam folder and train as spam"),
             );
             let _ = dispatch_put(spam_btn, "Style", VariantArg::I4(2)); // msoButtonCaption = 2
+            let cookie = crate::com_invoke::advise_button_click(
+                spam_btn,
+                crate::addin_core::AddinCore::train_selected_as_spam,
+            );
+            let _ = std::fs::OpenOptions::new().append(true).open(&debug_path)
+                .and_then(|mut f| { use std::io::Write; writeln!(f, "toolbar: Spam click sink cookie={cookie:?}") });
             let _ = dispatch_put(
                 spam_btn,
                 "OnAction",
@@ -353,6 +391,12 @@ impl ToolbarManager {
                 VariantArg::BStr("Recover message from spam and train as not spam"),
             );
             let _ = dispatch_put(ham_btn, "Style", VariantArg::I4(2)); // msoButtonCaption = 2
+            let cookie = crate::com_invoke::advise_button_click(
+                ham_btn,
+                crate::addin_core::AddinCore::train_selected_as_ham,
+            );
+            let _ = std::fs::OpenOptions::new().append(true).open(&debug_path)
+                .and_then(|mut f| { use std::io::Write; writeln!(f, "toolbar: Not Spam click sink cookie={cookie:?}") });
             let _ = dispatch_put(
                 ham_btn,
                 "OnAction",
