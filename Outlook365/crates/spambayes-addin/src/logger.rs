@@ -21,7 +21,6 @@ use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Mutex;
-use std::time::SystemTime;
 
 use crate::LogLevel;
 
@@ -169,33 +168,19 @@ impl LogLevel {
     }
 }
 
-/// Formats the current system time as `YYYY-MM-DD HH:MM:SS`.
+/// Formats the current local wall-clock time as `YYYY-MM-DD HH:MM:SS`.
 fn format_timestamp() -> String {
-    let now = SystemTime::now();
-    let duration = now
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .unwrap_or_default();
-
-    let total_secs = duration.as_secs();
-
-    // Convert to date/time components (simplified UTC calculation).
-    let secs_per_day: u64 = 86400;
-    let days = total_secs / secs_per_day;
-    let day_secs = total_secs % secs_per_day;
-
-    let hours = day_secs / 3600;
-    let minutes = (day_secs % 3600) / 60;
-    let seconds = day_secs % 60;
-
-    // Calculate year, month, day from days since epoch (1970-01-01).
-    let (year, month, day) = days_to_date(days);
-
+    // SAFETY: GetLocalTime has no preconditions and only returns a value.
+    let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
     format!(
-        "{year:04}-{month:02}-{day:02} {hours:02}:{minutes:02}:{seconds:02}"
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+        t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond
     )
 }
-
 /// Converts days since Unix epoch to (year, month, day).
+///
+/// No longer used for log timestamps (they use local time); kept for its tests.
+#[cfg(test)]
 fn days_to_date(days_since_epoch: u64) -> (u64, u64, u64) {
     // Algorithm based on Howard Hinnant's civil_from_days.
     let z = days_since_epoch + 719468;

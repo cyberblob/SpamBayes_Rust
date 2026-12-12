@@ -821,6 +821,8 @@ unsafe fn handle_item_add(sink: &FolderItemsSink, mail_item: *mut c_void) {
         .unwrap_or_else(|| "<unknown>".to_string());
     let msg_class = dispatch_get_string(mail_item, "MessageClass")
         .unwrap_or_else(|| "IPM.Note".to_string());
+    // Result text for the single verbosity-0 OUTCOME line; None = nothing was done.
+    let mut outcome: Option<&str> = None;
 
     log_debug(&debug_path, &format!(
         "  [DEBUG] raw Subject={raw_subject:?}, ConversationTopic={raw_conv_topic:?}, resolved='{subject}'"
@@ -845,11 +847,11 @@ unsafe fn handle_item_add(sink: &FolderItemsSink, mail_item: *mut c_void) {
         "PICKUP folder='{}' class={} sender='{}' subject='{}'",
         sink.folder_name, msg_class, sender, subject
     ));
-    log_debug_important(&debug_path, &format!(
+    log_debug(&debug_path, &format!(
         "========== ItemAdd FIRED in '{}' ==========", sink.folder_name
     ));
-    log_debug_important(&debug_path, &format!("  Subject: {subject}"));
-    log_debug_important(&debug_path, &format!("  Sender: {sender}"));
+    log_debug(&debug_path, &format!("  Subject: {subject}"));
+    log_debug(&debug_path, &format!("  Sender: {sender}"));
     log_debug(&debug_path, &format!("  MessageClass: {msg_class}"));
 
     // ── Message class gate ──────────────────────────────────────────────────
@@ -1218,10 +1220,10 @@ unsafe fn handle_item_add(sink: &FolderItemsSink, mail_item: *mut c_void) {
         Classification::Ham => "Ham",
     };
 
-    log_debug_important(&debug_path, &format!(
+    log_debug(&debug_path, &format!(
         "  *** CLASSIFICATION: {classification_name} ***"
     ));
-    log_debug_important(&debug_path, &format!(
+    log_debug(&debug_path, &format!(
         "  Score: {:.2}%", result.score_pct
     ));
     log_debug(&debug_path, &format!(
@@ -1414,6 +1416,7 @@ unsafe fn handle_item_add(sink: &FolderItemsSink, mail_item: *mut c_void) {
                     set_cleanup_timestamp_via_property_accessor(mail_item, now_secs, &debug_path);
                 }
                 let moved = move_item_to_folder(mail_item, dest_folder_id, &debug_path);
+                outcome = Some(if moved { "moved" } else { "MOVE FAILED, left in place" });
                 if moved && rec_origin.is_some() {
                     if let Some(k) = &rec_key {
                         crate::addin_core::incr_record(
@@ -1428,6 +1431,7 @@ unsafe fn handle_item_add(sink: &FolderItemsSink, mail_item: *mut c_void) {
                 log_pipe(&debug_path, &format!(
                     "ACTION SKIPPED action is Move but no {classification_name} destination folder is configured; message left in place"
                 ));
+                outcome = Some("NOT MOVED, no destination folder configured");
             }
         }
         FilterAction::Copy => {
@@ -1451,6 +1455,7 @@ unsafe fn handle_item_add(sink: &FolderItemsSink, mail_item: *mut c_void) {
                     set_cleanup_timestamp_via_property_accessor(mail_item, now_secs, &debug_path);
                 }
                 copy_item_to_folder(mail_item, dest_folder_id, &debug_path);
+                outcome = Some("copied");
             } else {
                 log_debug(&debug_path, &format!(
                     "  Action: COPY but no {classification_name} folder configured"
@@ -1458,6 +1463,7 @@ unsafe fn handle_item_add(sink: &FolderItemsSink, mail_item: *mut c_void) {
                 log_pipe(&debug_path, &format!(
                     "ACTION SKIPPED action is Copy but no {classification_name} destination folder is configured; message left in place"
                 ));
+                outcome = Some("NOT COPIED, no destination folder configured");
             }
         }
         FilterAction::Untouched => {
@@ -1495,6 +1501,12 @@ unsafe fn handle_item_add(sink: &FolderItemsSink, mail_item: *mut c_void) {
     log_pipe(&debug_path, &format!(
         "DONE '{}' -> {} ({:.2}%)", subject, classification_name, result.score_pct
     ));
+    if let Some(text) = outcome {
+        log_outcome(&debug_path, &format!(
+            "{classification_name} {:.2}% -> {text}: '{subject}' from '{sender}' ({})",
+            result.score_pct, sink.folder_name
+        ));
+    }
 }
 
 // ─── COM Helpers for MailItem operations ─────────────────────────────────────
@@ -3586,7 +3598,34 @@ fn log_debug(path: &str, msg: &str) {
 /// verbosity is 0 can still see why a message was or was not filtered.
 /// Lines are tagged `[PIPE]` so they can be grepped out of the verbose trace.
 fn log_pipe(path: &str, msg: &str) {
+    let level = FOLDER_SINK_VERBOSE.load(Ordering::Relaxed);
+    if level == 0 && !pipe_line_shown_at_level_0(msg) {
+        return;
+    }
     write_log_line(path, &format!("[PIPE] {msg}"));
+}
+/// Prefixes of `[PIPE]` lines that are still written at verbosity 0.
+///
+/// Level 0 keeps failures, warnings, bounce handling, training results and the
+/// startup summary. The per-message trail (PICKUP, CLASSIFY, ACTION, MOVE OK,
+/// SKIP, DONE, CONFIG, PACED ...) needs level 1 or higher; at level 0 each
+/// handled message gets a single `OUTCOME` line instead.
+fn pipe_line_shown_at_level_0(msg: &str) -> bool {
+    const PREFIXES: &[&str] = &[
+        "OUTCOME", "STARTUP build=", "STARTUP NOT WATCHING", "HOOKS ACTIVE", "CLASSIFIER", "WARNING",
+        "HOOK FAILED", "MOVE FAILED", "CLASSIFY FAILED", "ACTION SKIPPED",
+        "BOUNCE", "CACHED", "RECOVERY", "MANUAL SPAM", "COM ",
+    ];
+    PREFIXES.iter().any(|p| msg.starts_with(p))
+}
+/// Write the single per-message result line used at verbosity 0.
+///
+/// Called after the move/copy result is known. At level 1+ the `[PIPE]`
+/// trail already says the same thing, so nothing is written here.
+fn log_outcome(path: &str, msg: &str) {
+    if FOLDER_SINK_VERBOSE.load(Ordering::Relaxed) == 0 {
+        write_log_line(path, &format!("[PIPE] OUTCOME {msg}"));
+    }
 }
 
 /// Public entry point for other modules to write a `[PIPE]` line.
@@ -3604,18 +3643,36 @@ fn log_debug_important(path: &str, msg: &str) {
     write_log_line(path, msg);
 }
 
+/// Set once the previous session's log has been rotated out of the way.
+static LOG_ROTATED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Start a clean `folder_monitor.log` for this Outlook launch.
+///
+/// On the first write of the process the existing log is renamed to
+/// `folder_monitor.prev.log`, replacing any older copy, so only the current and
+/// the previous launch are kept. If the rename fails the old log is truncated.
+fn rotate_log_once(path: &str) {
+    if LOG_ROTATED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let log = std::path::Path::new(path);
+    if !log.exists() {
+        return;
+    }
+    let prev = log.with_file_name("folder_monitor.prev.log");
+    let _ = std::fs::remove_file(&prev);
+    if std::fs::rename(log, &prev).is_err() {
+        let _ = std::fs::File::create(log);
+    }
+}
 fn write_log_line(path: &str, msg: &str) {
     use std::io::Write;
+    if path.ends_with("folder_monitor.log") {
+        rotate_log_once(path);
+    }
     // Format as YYYY-MM-DD HH:MM:SS (approximate from epoch)
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default();
-    let secs = now.as_secs();
-    // Simple time formatting: hours:minutes:seconds of day
-    let time_of_day = secs % 86400;
-    let hours = time_of_day / 3600;
-    let minutes = (time_of_day % 3600) / 60;
-    let seconds = time_of_day % 60;
+    // Local wall-clock time (not UTC), so entries match the user's clock.
+    let local = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+    let (hours, minutes, seconds) = (local.wHour, local.wMinute, local.wSecond);
     let _ = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -4547,6 +4604,14 @@ mod cleanup_provider_tests {
 #[cfg(test)]
 mod fast_batch_tests {
     use super::*;
+    #[test]
+    fn level_0_keeps_failures_and_hides_the_trail() {
+        assert!(pipe_line_shown_at_level_0("MOVE FAILED cannot resolve MailItem.Move"));
+        assert!(pipe_line_shown_at_level_0("OUTCOME Spam 100.00% -> moved: 'x'"));
+        assert!(!pipe_line_shown_at_level_0("PICKUP folder='Inbox'"));
+        assert!(!pipe_line_shown_at_level_0("MOVE OK MailItem.Move succeeded"));
+        assert!(!pipe_line_shown_at_level_0("DONE 'x' -> Spam (100.00%)"));
+    }
 
     #[test]
     fn fast_mode_starts_at_threshold() {

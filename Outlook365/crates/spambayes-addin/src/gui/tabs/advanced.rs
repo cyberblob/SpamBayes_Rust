@@ -1095,7 +1095,7 @@ impl AdvancedTab {
         let verb_row = GtkBox::new(Orientation::Horizontal, 8);
         verb_row.set_valign(Align::Center);
 
-        let verb_label = Label::new(Some("Log file verbosity:"));
+        let verb_label = Label::new(Some("Log verbosity (0=quiet, 1=normal, 2=verbose):"));
         verb_label.set_halign(Align::Start);
 
         let verb_entry = Entry::new();
@@ -1179,7 +1179,7 @@ impl AdvancedTab {
             let msg = format!(
                 "Log file not found.\n\nExpected location:\n{}\n\n\
                  The log file is created when SpamBayes performs operations \
-                 with verbosity > 0.",
+                 and is written at every verbosity level.",
                 path.display()
             );
             let label = Label::new(Some(&msg));

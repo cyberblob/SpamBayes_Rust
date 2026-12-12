@@ -301,20 +301,34 @@ The add-in writes timestamped diagnostic logs to `%LOCALAPPDATA%\SpamBayes\`:
 | Log File | Content |
 |----------|---------|
 | `addin_debug.log` | COM lifecycle, toolbar, timer events, configuration, errors |
+| `folder_monitor.log` | Per-message filtering trail: pickup, classification, action, move result. Started fresh at every Outlook launch. |
+| `folder_monitor.prev.log` | The previous launch's `folder_monitor.log`. Replaced at each launch, so only two launches are kept. |
 
-Example log output:
+### Log verbosity
+
+The `verbose` setting (`[General] verbose`, or **Advanced > Diagnostics** in the Manager) controls how much `folder_monitor.log` records. Failures and warnings are written at every level.
+
+| Level | Name | What is written |
+|-------|------|-----------------|
+| 0 | Quiet | One `OUTCOME` line per message that was acted on, written after the move result is known. Also the startup summary and anything that needs attention: `WARNING`, `HOOK FAILED`, `MOVE FAILED`, `CLASSIFY FAILED`, `ACTION SKIPPED`, `BOUNCE`, `CACHED`, `RECOVERY`, `MANUAL SPAM`. |
+| 1 | Normal | Level 0, plus the per-message trail: `PICKUP`, `CLASSIFY`, `ACTION`, `MOVE OK` or `MOVE FAILED`, `DONE`, `SKIP` reasons, `CONFIG`, `PACED`, `SETTLE`. The `OUTCOME` line is not written, since the trail already says the same thing. |
+| 2 | Verbose | Everything: every `ItemAdd` event, subject and sender, scoring details, thresholds, content source, paced-scan steps, timer and sync state. |
+
+Level 0 example (a failed move reads `MOVE FAILED, left in place`):
 ```
-[15:30:45] ========== ItemAdd FIRED in 'Junk Email' ==========
-[15:30:45]   Subject: Win a free iPhone!!!
-[15:30:45]   Sender: spammer@evil.com
-[15:30:45]   MessageClass: IPM.Note
-[15:30:45]   Content source: Headers (2048 bytes) + Body (512 bytes)
-[15:30:45]   *** CLASSIFICATION: Spam ***
-[15:30:45]   Score: 87.34%
-[15:30:45]   Spam threshold: 18.90%, Unsure threshold: 13.40%
-[15:30:45]   Action: MOVE to Spam folder (entry=0000000097D1...)
-[15:30:45]   Processing COMPLETE for 'Win a free iPhone!!!'
+[15:30:45] [PIPE] OUTCOME Spam 87.34% -> moved: 'Win a free iPhone!!!' from 'spammer@evil.com' (Junk Email)
 ```
+
+Level 1 example:
+```
+[15:30:45] [PIPE] PICKUP folder='Junk Email' class=IPM.Note sender='spammer@evil.com' subject='Win a free iPhone!!!'
+[15:30:45] [PIPE] CLASSIFY Spam score=87.34% (spam>=18.9, unsure>=13.4, 2560 bytes scored)
+[15:30:45] [PIPE] ACTION configured for Spam: Move (destination set)
+[15:30:45] [PIPE] MOVE OK MailItem.Move succeeded
+[15:30:45] [PIPE] DONE 'Win a free iPhone!!!' -> Spam (87.34%)
+```
+
+Level 2 adds lines such as `ItemAdd FIRED`, `Subject:`, `Sender:`, `Content source:`, `Spam threshold:` and `Processing COMPLETE`.
 
 ## Security
 
