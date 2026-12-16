@@ -213,6 +213,77 @@ pub unsafe fn get_dispid(disp: *mut c_void, name: &str) -> Result<i32, HRESULT> 
     }
 }
 
+// Trusted Outlook.Application (from OnConnection)
+
+/// The `Application` object Outlook passed to `OnConnection`, as an
+/// `IDispatch` with one reference owned by this static.
+///
+/// Outlook's object model guard only trusts objects reached from this
+/// `Application`. Objects reached from a `CoCreateInstance("Outlook.Application")`
+/// instance are untrusted, and reading `Body` or addresses on them can raise
+/// "A program is trying to access email address information".
+static TRUSTED_APP: std::sync::atomic::AtomicPtr<c_void> =
+    std::sync::atomic::AtomicPtr::new(ptr::null_mut());
+
+/// Remember the `OnConnection` Application for later use by
+/// [`trusted_application_addref`]. Queries `IDispatch` and checks that
+/// `GetNamespace` resolves; if not, nothing is stored and callers fall back.
+///
+/// Returns true if the pointer was accepted.
+///
+/// # Safety
+///
+/// `app` must be null or a valid COM interface pointer. Call on the STA thread.
+pub unsafe fn set_trusted_application(app: *mut c_void) -> bool {
+    clear_trusted_application();
+    if app.is_null() {
+        return false;
+    }
+    let iid_dispatch = GUID::from_u128(0x00020400_0000_0000_C000_000000000046);
+    let vtbl = *(app as *const *const IDispatchVtbl);
+    let mut disp: *mut c_void = ptr::null_mut();
+    let hr = ((*vtbl).query_interface)(app, &raw const iid_dispatch, &raw mut disp);
+    if hr.is_err() || disp.is_null() {
+        return false;
+    }
+    if get_dispid(disp, "GetNamespace").is_err() {
+        let dvtbl = *(disp as *const *const IDispatchVtbl);
+        ((*dvtbl).release)(disp);
+        return false;
+    }
+    TRUSTED_APP.store(disp, std::sync::atomic::Ordering::SeqCst);
+    true
+}
+
+/// Drop the stored trusted Application (call from `OnDisconnection`).
+///
+/// # Safety
+///
+/// Call on the STA thread.
+pub unsafe fn clear_trusted_application() {
+    let old = TRUSTED_APP.swap(ptr::null_mut(), std::sync::atomic::Ordering::SeqCst);
+    if !old.is_null() {
+        let vtbl = *(old as *const *const IDispatchVtbl);
+        ((*vtbl).release)(old);
+    }
+}
+
+/// Return the trusted Application with an added reference that the caller
+/// must release, or null if none is stored.
+///
+/// # Safety
+///
+/// Call on the STA thread.
+pub unsafe fn trusted_application_addref() -> *mut c_void {
+    let app = TRUSTED_APP.load(std::sync::atomic::Ordering::SeqCst);
+    if app.is_null() {
+        return ptr::null_mut();
+    }
+    let vtbl = *(app as *const *const IDispatchVtbl);
+    ((*vtbl).add_ref)(app);
+    app
+}
+
 // ─── Public API ──────────────────────────────────────────────────────────────
 
 /// Get a property value from a COM object via IDispatch.

@@ -3274,6 +3274,13 @@ unsafe fn advise_items_event(
 /// Since Outlook is already running (we're loaded in-process), this
 /// connects to the existing running instance rather than starting a new one.
 unsafe fn get_outlook_application() -> *mut c_void {
+    // Prefer the trusted Application from OnConnection: items reached from a
+    // CoCreateInstance Application are untrusted and can raise Outlook's
+    // "program is trying to access email address information" prompt.
+    let trusted = crate::com_invoke::trusted_application_addref();
+    if !trusted.is_null() {
+        return trusted;
+    }
     // CLSID for Outlook.Application: {0006F03A-0000-0000-C000-000000000046}
     let outlook_clsid = GUID::from_u128(0x0006F03A_0000_0000_C000_000000000046);
     let iid_dispatch = GUID::from_u128(0x00020400_0000_0000_C000_000000000046);

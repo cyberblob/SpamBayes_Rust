@@ -593,6 +593,11 @@ unsafe fn advise_sync_event(
 /// Since Outlook is already running (we're loaded in-process), this
 /// connects to the existing running instance rather than starting a new one.
 unsafe fn get_outlook_application() -> *mut c_void {
+    // Prefer the trusted Application from OnConnection (see folder_sink).
+    let trusted = crate::com_invoke::trusted_application_addref();
+    if !trusted.is_null() {
+        return trusted;
+    }
     // CLSID for Outlook.Application: {0006F03A-0000-0000-C000-000000000046}
     let outlook_clsid = GUID::from_u128(0x0006F03A_0000_0000_C000_000000000046);
     let iid_dispatch = GUID::from_u128(0x00020400_0000_0000_C000_000000000046);
@@ -645,14 +650,10 @@ fn sync_log_path() -> String {
 /// Log a sync-related message to folder_monitor.log at importance level 1.
 fn log_sync(path: &str, msg: &str) {
     use std::io::Write;
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default();
-    let secs = now.as_secs();
-    let time_of_day = secs % 86400;
-    let hours = time_of_day / 3600;
-    let minutes = (time_of_day % 3600) / 60;
-    let seconds = time_of_day % 60;
+    // Local wall-clock time, matching folder_sink::write_log_line.
+    // SAFETY: GetLocalTime has no preconditions and only returns a value.
+    let local = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+    let (hours, minutes, seconds) = (local.wHour, local.wMinute, local.wSecond);
     let _ = std::fs::OpenOptions::new()
         .create(true)
         .append(true)

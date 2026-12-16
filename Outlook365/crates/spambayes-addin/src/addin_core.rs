@@ -440,7 +440,9 @@ unsafe extern "system" fn toolbar_timer_proc(
     let _ = std::fs::OpenOptions::new().append(true).create(true).open(&debug_path)
         .and_then(|mut f| { use std::io::Write; writeln!(f, "toolbar_timer_proc: FIRED") });
 
-    // Get Application via CoCreateInstance("Outlook.Application")
+    // Prefer the trusted Application from OnConnection; fall back to
+    // CoCreateInstance("Outlook.Application") (untrusted by the object model guard).
+    let trusted_app = crate::com_invoke::trusted_application_addref();
     // CLSID for Outlook.Application: {0006F03A-0000-0000-C000-000000000046}
     let outlook_clsid = GUID::from_u128(0x0006F03A_0000_0000_C000_000000000046);
 
@@ -458,13 +460,18 @@ unsafe extern "system" fn toolbar_timer_proc(
 
     let iid_dispatch = GUID::from_u128(0x00020400_0000_0000_C000_000000000046);
     let mut app_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
-    let hr = CoCreateInstance(
-        &raw const outlook_clsid,
-        std::ptr::null_mut(),
-        4, // CLSCTX_LOCAL_SERVER
-        &raw const iid_dispatch,
-        &raw mut app_ptr,
-    );
+    let hr = if trusted_app.is_null() {
+        CoCreateInstance(
+            &raw const outlook_clsid,
+            std::ptr::null_mut(),
+            4, // CLSCTX_LOCAL_SERVER
+            &raw const iid_dispatch,
+            &raw mut app_ptr,
+        )
+    } else {
+        app_ptr = trusted_app;
+        0
+    };
 
     let _ = std::fs::OpenOptions::new().append(true).open(&debug_path)
         .and_then(|mut f| { use std::io::Write; writeln!(f, "toolbar_timer_proc: CoCreateInstance hr={hr:#X} ptr={app_ptr:?}") });
@@ -2166,6 +2173,13 @@ impl AddinCore {
             }
         }
         self.application = Some(application);
+        // Keep a trusted IDispatch for the object model guard (see com_invoke).
+        let trusted_ok = unsafe { crate::com_invoke::set_trusted_application(application) };
+        let _ = std::fs::OpenOptions::new().append(true).open(&debug_path)
+            .and_then(|mut f| {
+                use std::io::Write;
+                writeln!(f, "OnConnection: trusted Application stored={trusted_ok}")
+            });
 
         let _ = std::fs::OpenOptions::new()
             .append(true)
@@ -2376,6 +2390,7 @@ impl AddinCore {
 
         // Release Application reference.
         self.application = None;
+        unsafe { crate::com_invoke::clear_trusted_application() };
 
         // Shut down manager process if still running.
         if let Some(mut child) = self.gtk_runtime.take() {
