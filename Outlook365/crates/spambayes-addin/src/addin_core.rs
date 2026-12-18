@@ -2180,6 +2180,15 @@ impl AddinCore {
                 use std::io::Write;
                 writeln!(f, "OnConnection: trusted Application stored={trusted_ok}")
             });
+        // Outlook shows its programmatic-access prompt when Security Center
+        // reports the antivirus as off or out of date; record that status.
+        let av_line = crate::av_status::describe_antivirus_status();
+        let _ = std::fs::OpenOptions::new().append(true).open(&debug_path)
+            .and_then(|mut f| {
+                use std::io::Write;
+                writeln!(f, "OnConnection: {av_line}")
+            });
+        crate::folder_sink::pipeline_log(&format!("COM {av_line}"));
 
         let _ = std::fs::OpenOptions::new()
             .append(true)

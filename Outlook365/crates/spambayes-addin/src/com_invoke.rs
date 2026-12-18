@@ -449,7 +449,64 @@ pub unsafe fn dispatch_invoke_method(
 /// # Safety
 ///
 /// `disp` must be a valid IDispatch COM pointer.
+#[track_caller]
 pub unsafe fn dispatch_get_string(disp: *mut c_void, name: &str) -> Option<String> {
+    let caller = std::panic::Location::caller();
+    let guarded = is_guarded_property(name);
+    let started = std::time::Instant::now();
+    if guarded {
+        log_guarded_access(name, caller, None);
+    }
+    let result = dispatch_get_string_inner(disp, name);
+    if guarded {
+        let ms = started.elapsed().as_millis();
+        // A security prompt blocks the call until the user answers, so a slow
+        // guarded read identifies the access that raised the dialog.
+        if ms >= 1000 {
+            log_guarded_access(name, caller, Some(ms));
+        }
+    }
+    result
+}
+
+/// Properties Outlook's object model guard protects (address/body data).
+fn is_guarded_property(name: &str) -> bool {
+    const GUARDED: &[&str] = &[
+        "Body", "HTMLBody", "SenderName", "SenderEmailAddress", "Organizer",
+        "To", "CC", "BCC", "ReplyRecipientNames", "RTFBody", "Address",
+    ];
+    GUARDED.iter().any(|g| g.eq_ignore_ascii_case(name))
+}
+
+static GUARDED_ACCESS_COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Write a `[PIPE] COM GUARDED` line to folder_monitor.log (shown at every
+/// verbosity level). The first 25 reads are logged individually, then every
+/// 200th, so a large startup scan cannot flood the log. Reads that took
+/// 1s or more (`elapsed_ms` set) are always logged.
+fn log_guarded_access(name: &str, caller: &std::panic::Location<'_>, elapsed_ms: Option<u128>) {
+    use std::sync::atomic::Ordering;
+    let n = if elapsed_ms.is_none() {
+        GUARDED_ACCESS_COUNT.fetch_add(1, Ordering::Relaxed) + 1
+    } else {
+        GUARDED_ACCESS_COUNT.load(Ordering::Relaxed)
+    };
+    let trusted = !TRUSTED_APP.load(Ordering::Relaxed).is_null();
+    let file = caller.file().rsplit(['\\', '/']).next().unwrap_or("?");
+    match elapsed_ms {
+        Some(ms) => crate::folder_sink::pipeline_log(&format!(
+            "COM GUARDED SLOW read of '{name}' took {ms} ms at {file}:{} (n={n}, trusted_app_set={trusted}); a security prompt was probably raised by this call",
+            caller.line()
+        )),
+        None if n <= 25 || n % 200 == 0 => crate::folder_sink::pipeline_log(&format!(
+            "COM GUARDED read of '{name}' at {file}:{} (n={n}, trusted_app_set={trusted})",
+            caller.line()
+        )),
+        None => {}
+    }
+}
+
+unsafe fn dispatch_get_string_inner(disp: *mut c_void, name: &str) -> Option<String> {
     let dispid = get_dispid(disp, name).ok()?;
     let vtbl = *(disp as *const *const IDispatchVtbl);
 

@@ -1,8 +1,8 @@
 # SpamBayes Outlook Add-in (Rust)
 
-A native Rust implementation of the SpamBayes Outlook COM add-in. This is a ground-up rewrite of the original Python SpamBayes Outlook2000 plugin, compiled to standalone 64-bit and 32-bit DLLs that load directly into Microsoft Outlook without requiring a Python runtime.
+A native Rust implementation of the SpamBayes Outlook COM add-in. This is a ground-up rewrite of the original Python SpamBayes Outlook2000 plugin, compiled to standalone 64-bit and 32-bit DLLs that load directly into Microsoft Outlook 365 (desktop) without requiring a Python runtime.
 
-**Version:** 0.3.0-alpha.16
+**Version:** 0.3.0-alpha.17
 
 ## Overview
 
@@ -125,7 +125,7 @@ target/i686-pc-windows-msvc/release/spambayes_addin.dll       # COM DLL for 32-b
 target/x86_64-pc-windows-msvc/release/spambayes_manager.exe   # GTK4 Manager GUI
 target/x86_64-pc-windows-msvc/release/spambayes_clues.exe     # Show Clues viewer
 target/x86_64-pc-windows-msvc/release/spambayes_migrate.exe   # Python migration / rollback
-installer/output/SpamBayes_Outlook_Setup_0.3.0a16.exe           # Installer
+installer/output/SpamBayes_Outlook_Setup_0.3.0a17.exe           # Installer
 ```
 
 ### Key Dependencies
@@ -148,7 +148,7 @@ installer/output/SpamBayes_Outlook_Setup_0.3.0a16.exe           # Installer
 
 ### Via Installer (Recommended)
 
-Run `SpamBayes_Outlook_Setup_0.3.0a16.exe` as Administrator. The installer will:
+Run `SpamBayes_Outlook_Setup_0.3.0a17.exe` as Administrator. The installer will:
 1. Require Outlook to be closed (checks the Outlook mutex and the `OUTLOOK.EXE` process)
 2. Detect Outlook bitness, then install and register the matching DLL (`spambayes_addin.dll` for 64-bit, `spambayes_addin_x86.dll` for 32-bit). If bitness cannot be detected, both are registered
 3. Install the Manager, Clues viewer, migration tool, and GTK4 runtime to `C:\Program Files\SpamBayes\`
@@ -344,6 +344,15 @@ At level 1 and up, a button click writes the full trail instead of the `OUTCOME`
 
 Level 2 adds lines such as `ItemAdd FIRED`, `Subject:`, `Sender:`, `Content source:`, `Spam threshold:` and `Processing COMPLETE`.
 
+### Outlook "A program is trying to access email address information" prompt
+Outlook shows this prompt when something reads protected properties (message body, sender, recipients) through an object that Outlook does not trust, and Security Center reports the antivirus as missing, off, snoozed or out of date. SpamBayes reads these properties through the `Application` object Outlook hands to the add-in at startup, which Outlook trusts. To find out whether SpamBayes is involved, check these lines:
+| Log | Line | Meaning |
+|-----|------|---------|
+| `addin_debug.log` | `OnConnection: trusted Application stored=true` | The trusted object is in use. `false` means the add-in fell back to an untrusted one. |
+| `addin_debug.log` and `folder_monitor.log` | `AV status: overall=GOOD ...` | Windows Security Center health for the antivirus, plus each registered product with its state and signature status. Anything other than `GOOD`, or a product that is `OFF`, `SNOOZED`, `EXPIRED` or `OUT-OF-DATE`, lets Outlook show the prompt for any add-in. |
+| `folder_monitor.log` | `[PIPE] COM GUARDED read of 'Body' at file.rs:123 (n=1, trusted_app_set=true)` | A protected property was read. The first 25 reads are logged, then every 200th. Written at every verbosity level. |
+| `folder_monitor.log` | `[PIPE] COM GUARDED SLOW read of ... took N ms at file.rs:123` | A protected read took 1 second or more, which means a prompt was probably waiting for an answer. This is the call that raised it. |
+If the antivirus status is not `GOOD`, update or re-enable the antivirus (for Defender: Windows Security > Virus & threat protection > Protection updates). The add-in only reports the status and does not change it. You can also check **File > Options > Trust Center > Trust Center Settings > Programmatic Access** in Outlook. Choosing "Never warn me" there hides the prompt but is not recommended.
 ## Security
 
 - **Snyk SAST**: 0 issues found in Rust code
@@ -373,7 +382,7 @@ Per-message history is not imported. The tool can also be run by hand: `spambaye
 This is an active development project (alpha). Current stats:
 - 5 workspace crates, 80+ Rust source files
 - 750+ unit and property tests across all crates
-- 53 implemented features (see `Outlook365/docs/RUST_ADDIN_STATS.md`)
+- 64 implemented features (see `Outlook365/docs/RUST_ADDIN_STATS.md`)
 
 ## Author
 

@@ -127,6 +127,23 @@ pub mod sections {
         ),
     };
 
+    /// Help content for the Outlook programmatic-access security prompt.
+    pub const SECURITY_PROMPT: HelpEntry = HelpEntry {
+        title: "Outlook security prompt",
+        description: "Outlook can show \"A program is trying to access email address \
+            information stored in Outlook\" when something reads message bodies or \
+            addresses and Windows Security Center reports your antivirus as missing, off, \
+            snoozed or out of date. SpamBayes reads mail through the object Outlook \
+            trusts, and records the antivirus status and every protected read in its \
+            logs so the cause can be found. It only reports the status and never changes \
+            your antivirus.",
+        tips: Some(
+            "? Open addin_debug.log and look for the \"AV status\" line; anything other than GOOD means Outlook may prompt for any add-in\n\
+             ? Update or re-enable your antivirus (Defender: Protection updates), then restart Outlook\n\
+             ? In folder_monitor.log, a \"COM GUARDED SLOW\" line names the call that raised the prompt\n\
+             ? Click Deny if you did not expect the prompt; avoid \"Never warn me\" in the Trust Center"
+        ),
+    };
     // -- Wizard pages --
 
     /// Help entry for the Configuration Wizard Welcome page.

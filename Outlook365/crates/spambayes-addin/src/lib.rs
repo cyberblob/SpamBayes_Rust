@@ -72,6 +72,7 @@
 //! levels include lower ones (Requirement 17.3).
 
 pub mod addin_core;
+pub mod av_status;
 pub mod class_factory;
 pub mod cleanup_worker;
 pub mod com_invoke;

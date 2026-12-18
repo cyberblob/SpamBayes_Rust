@@ -9,7 +9,7 @@ members = [
 resolver = "2"
 
 [workspace.package]
-version = "0.3.0-alpha.16"
+version = "0.3.0-alpha.17"
 edition = "2021"
 license = "AGPL-3.0-or-later"
 authors = ["Douglas Farrell"]
@@ -27,6 +27,7 @@ windows = { version = "0.58", features = [
     "Win32_System_SystemInformation",
     "Win32_Foundation",
     "Win32_System_Registry",
+    "Win32_System_SecurityCenter",
     "Win32_System_LibraryLoader",
     "Win32_Storage_FileSystem",
     "Win32_UI_WindowsAndMessaging",

@@ -25,7 +25,6 @@ Outlook365/gtk4-bundle/x64/
 Outlook365/crates/spambayes-addin/src/gui/FEATURE_PARITY.md
 Outlook365/crates/spambayes-config/CONFIGURATION.md
 Outlook365/docs/gtk4-bundling.md
-Outlook365/docs/RUST_ADDIN_STATS.md
 Outlook365/DEPENDENCIES.md
 Outlook365/installer/README.md
 fix_config.py
@@ -33,4 +32,4 @@ Outlook365/build_err.txt
 
 
 Outlook365/DOCUMENTATION/FINISHED_CODE_EVALUATION_REPORT.md
-RUST_ADDIN_STATS.md
+
