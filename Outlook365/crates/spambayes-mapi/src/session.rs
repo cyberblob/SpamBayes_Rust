@@ -1,4 +1,4 @@
-//! MAPI session management.
+﻿//! MAPI session management.
 //!
 //! Provides safe wrappers around the raw MAPI/COM APIs for session
 //! initialization, logon, profile name retrieval, and message store
@@ -31,6 +31,13 @@ use crate::errors::MsgStoreError;
 const MAPI_NO_MAIL: u32 = 0x00000008;
 const MAPI_EXTENDED: u32 = 0x00000020;
 const MAPI_USE_DEFAULT: u32 = 0x00000040;
+
+/// `MAPI_E_TIMEOUT`, reported when the logon thread does not answer in time.
+#[allow(clippy::cast_possible_wrap)]
+const MAPI_E_TIMEOUT: i32 = 0x8004_0401_u32 as i32;
+
+/// How long Outlook's main thread waits for `MAPILogonEx` before giving up.
+const MAPI_LOGON_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// MAPI table flags.
 const MAPI_DEFERRED_ERRORS: u32 = 0x00000008;
@@ -450,32 +457,66 @@ impl MapiSession {
             return Err(mapi_error(hr, "MAPIInitialize"));
         }
 
-        // Step 2: Log on with default profile (no UI)
-        let flags = MAPI_NO_MAIL | MAPI_EXTENDED | MAPI_USE_DEFAULT;
-        let mut session_ptr: *mut c_void = ptr::null_mut();
-
-        // Pass empty strings for profile name and password (not null pointers).
-        // The Python MAPI bindings pass "" which translates to a pointer to a
-        // null terminator. Some MAPI providers behave differently with null vs
-        // empty string — matching the Python behavior ensures compatibility.
-        let empty_str: [u8; 1] = [0];
-
-        let hr = unsafe {
-            MAPILogonEx(
-                0,                       // no parent window
-                empty_str.as_ptr(),      // empty profile name (use default)
-                empty_str.as_ptr(),      // empty password
-                flags,
-                &raw mut session_ptr,
-            )
-        };
-
-        if hr != S_OK || session_ptr.is_null() {
-            // Clean up: uninitialize since we already initialized
+        // Step 2: Log on with default profile (no UI), on a worker thread so
+        // a hung MAPI provider cannot freeze Outlook's main thread forever.
+        //
+        // Ownership of the MAPIInitialize reference:
+        // - result received in time: this thread owns it (Drop balances it);
+        // - timeout: the worker owns it and balances it when logon ends.
+        let (tx, rx) = std::sync::mpsc::channel::<Result<usize, i32>>();
+        let spawned = std::thread::Builder::new()
+            .name("spambayes-mapi-logon".to_string())
+            .spawn(move || {
+                let flags = MAPI_NO_MAIL | MAPI_EXTENDED | MAPI_USE_DEFAULT;
+                let mut session_ptr: *mut c_void = ptr::null_mut();
+                // Empty strings (not null pointers) match the Python bindings.
+                let empty_str: [u8; 1] = [0];
+                let hr = unsafe {
+                    MAPILogonEx(
+                        0,
+                        empty_str.as_ptr(),
+                        empty_str.as_ptr(),
+                        flags,
+                        &raw mut session_ptr,
+                    )
+                };
+                let outcome = if hr == S_OK && !session_ptr.is_null() {
+                    Ok(session_ptr as usize)
+                } else {
+                    Err(hr)
+                };
+                if tx.send(outcome).is_err() {
+                    // The caller gave up (timeout). Clean up here.
+                    match outcome {
+                        Ok(p) => drop(Self {
+                            session: p as *mut c_void,
+                            stores: HashMap::new(),
+                            default_store_eid: None,
+                            initialized: true,
+                        }),
+                        Err(_) => unsafe { MAPIUninitialize() },
+                    }
+                }
+            });
+        if spawned.is_err() {
             unsafe { MAPIUninitialize() };
-            return Err(mapi_error(hr, "MAPILogonEx"));
+            return Err(mapi_error(MAPI_E_TIMEOUT, "MAPILogonEx (thread spawn failed)"));
         }
 
+        let session_ptr: *mut c_void = match rx.recv_timeout(MAPI_LOGON_TIMEOUT) {
+            Ok(Ok(p)) => p as *mut c_void,
+            Ok(Err(hr)) => {
+                unsafe { MAPIUninitialize() };
+                return Err(mapi_error(hr, "MAPILogonEx"));
+            }
+            Err(_) => {
+                // Dropping `rx` makes the worker's send fail, so it cleans up.
+                return Err(mapi_error(
+                    MAPI_E_TIMEOUT,
+                    "MAPILogonEx timed out; spam filtering disabled this session",
+                ));
+            }
+        };
         // Step 3: Set LC_NUMERIC locale to "C" (Requirement 1.7).
         //
         // MAPILogonEx may change the CRT locale away from "C". The
