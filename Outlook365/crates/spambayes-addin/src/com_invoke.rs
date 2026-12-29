@@ -239,7 +239,10 @@ static TRUSTED_APP: std::sync::atomic::AtomicPtr<c_void> =
 ///
 /// `app` must be null or a valid COM interface pointer. Call on the STA thread.
 pub unsafe fn set_trusted_application(app: *mut c_void) -> Result<String, String> {
-    clear_trusted_application();
+    // Keep a working stored object if one exists.
+    if !TRUSTED_APP.load(std::sync::atomic::Ordering::SeqCst).is_null() {
+        return Ok("already stored".to_string());
+    }
     if app.is_null() {
         return Err("Application pointer is null".to_string());
     }
@@ -250,12 +253,21 @@ pub unsafe fn set_trusted_application(app: *mut c_void) -> Result<String, String
     if hr.is_err() || disp.is_null() {
         return Err(format!("QueryInterface(IDispatch) failed hr={:#X}", hr.0));
     }
-    let note = match get_dispid(disp, "GetNamespace") {
-        Ok(_) => "GetNamespace resolves".to_string(),
-        Err(e) => format!("GetNamespace lookup failed hr={:#X} (stored anyway)", e.0),
-    };
+    // Only keep an object that really resolves Outlook names. Early in
+    // startup the pointer can answer `DISP_E_UNKNOWNNAME` (0x80020006); a
+    // later call (OnStartupComplete) then succeeds.
+    let (r_ns, r_sess) = (get_dispid(disp, "GetNamespace"), get_dispid(disp, "Session"));
+    if r_ns.is_err() || r_sess.is_err() {
+        let dvtbl = *(disp as *const *const IDispatchVtbl);
+        ((*dvtbl).release)(disp);
+        return Err(format!(
+            "name lookup failed: GetNamespace={:?} Session={:?}",
+            r_ns.map_err(|e| format!("{:#X}", e.0)),
+            r_sess.map_err(|e| format!("{:#X}", e.0))
+        ));
+    }
     TRUSTED_APP.store(disp, std::sync::atomic::Ordering::SeqCst);
-    Ok(note)
+    Ok("GetNamespace and Session resolve".to_string())
 }
 
 /// Whether code may fall back to a `CoCreateInstance("Outlook.Application")`
@@ -315,6 +327,12 @@ pub unsafe fn clear_trusted_application() {
         let vtbl = *(old as *const *const IDispatchVtbl);
         ((*vtbl).release)(old);
     }
+}
+
+/// True when a trusted Application is stored.
+#[must_use]
+pub fn has_trusted_application() -> bool {
+    !TRUSTED_APP.load(std::sync::atomic::Ordering::SeqCst).is_null()
 }
 
 /// Return the trusted Application with an added reference that the caller

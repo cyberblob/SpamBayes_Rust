@@ -2455,6 +2455,19 @@ impl AddinCore {
 
         self.log_info("OnStartupComplete: Setting up toolbar and folder hooks");
 
+        // OnConnection can run before Outlook's object model answers name
+        // lookups; try the trusted Application again now.
+        if !crate::com_invoke::has_trusted_application() {
+            if let Some(app) = self.application.filter(|p| !p.is_null()) {
+                let r = unsafe { crate::com_invoke::set_trusted_application(app) };
+                let _ = std::fs::OpenOptions::new().append(true).open(&debug_path)
+                    .and_then(|mut f| {
+                        use std::io::Write;
+                        writeln!(f, "OnStartupComplete: trusted Application retry: {r:?}")
+                    });
+            }
+        }
+
         // Check if wizard should be launched (no config file exists).
         if let Some(config) = &self.config {
             if !config.filter.enabled {
