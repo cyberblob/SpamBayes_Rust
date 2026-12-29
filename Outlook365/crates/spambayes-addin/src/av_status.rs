@@ -30,6 +30,18 @@ fn health_name(h: WSC_SECURITY_PROVIDER_HEALTH) -> &'static str {
     }
 }
 
+/// True when Security Center reports the antivirus as healthy. Outlook shows
+/// its programmatic-access prompt for untrusted objects when this is false.
+/// An unreadable status counts as unhealthy.
+#[must_use]
+pub fn antivirus_healthy() -> bool {
+    let mut health = WSC_SECURITY_PROVIDER_HEALTH_GOOD;
+    // SAFETY: `health` is a valid out pointer for the duration of the call.
+    unsafe { WscGetSecurityProviderHealth(WSC_SECURITY_PROVIDER_ANTIVIRUS.0 as u32, &raw mut health) }
+        .is_ok()
+        && health == WSC_SECURITY_PROVIDER_HEALTH_GOOD
+}
+
 /// Describe the registered antivirus products and the overall antivirus
 /// health as one log line. Never fails; errors are included in the text.
 #[must_use]

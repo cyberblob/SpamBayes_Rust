@@ -229,30 +229,52 @@ static TRUSTED_APP: std::sync::atomic::AtomicPtr<c_void> =
 /// [`trusted_application_addref`]. Queries `IDispatch` and checks that
 /// `GetNamespace` resolves; if not, nothing is stored and callers fall back.
 ///
-/// Returns true if the pointer was accepted.
+/// Returns `Ok` with a short description if the pointer was accepted, or
+/// `Err` with the failing step and HRESULT. A failed `GetNamespace` lookup is
+/// only reported: the pointer Outlook passed is the trusted one, and falling
+/// back to a `CoCreateInstance` Application makes Outlook show its security
+/// prompt when Windows Security Center reports the antivirus as unhealthy.
 ///
 /// # Safety
 ///
 /// `app` must be null or a valid COM interface pointer. Call on the STA thread.
-pub unsafe fn set_trusted_application(app: *mut c_void) -> bool {
+pub unsafe fn set_trusted_application(app: *mut c_void) -> Result<String, String> {
     clear_trusted_application();
     if app.is_null() {
-        return false;
+        return Err("Application pointer is null".to_string());
     }
     let iid_dispatch = GUID::from_u128(0x00020400_0000_0000_C000_000000000046);
     let vtbl = *(app as *const *const IDispatchVtbl);
     let mut disp: *mut c_void = ptr::null_mut();
     let hr = ((*vtbl).query_interface)(app, &raw const iid_dispatch, &raw mut disp);
     if hr.is_err() || disp.is_null() {
-        return false;
+        return Err(format!("QueryInterface(IDispatch) failed hr={:#X}", hr.0));
     }
-    if get_dispid(disp, "GetNamespace").is_err() {
-        let dvtbl = *(disp as *const *const IDispatchVtbl);
-        ((*dvtbl).release)(disp);
-        return false;
-    }
+    let note = match get_dispid(disp, "GetNamespace") {
+        Ok(_) => "GetNamespace resolves".to_string(),
+        Err(e) => format!("GetNamespace lookup failed hr={:#X} (stored anyway)", e.0),
+    };
     TRUSTED_APP.store(disp, std::sync::atomic::Ordering::SeqCst);
-    true
+    Ok(note)
+}
+
+/// Whether code may fall back to a `CoCreateInstance("Outlook.Application")`
+/// object when no trusted Application is stored. Those objects are untrusted
+/// and make Outlook show a modal security prompt (which can freeze startup)
+/// when the antivirus is reported unhealthy, so the fallback is switched off
+/// in that case.
+static UNTRUSTED_FALLBACK_OK: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(true);
+
+/// Set from `OnConnection` using the Security Center health.
+pub fn set_untrusted_fallback_allowed(allowed: bool) {
+    UNTRUSTED_FALLBACK_OK.store(allowed, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// See [`set_untrusted_fallback_allowed`].
+#[must_use]
+pub fn untrusted_fallback_allowed() -> bool {
+    UNTRUSTED_FALLBACK_OK.load(std::sync::atomic::Ordering::SeqCst)
 }
 
 /// Drop the stored trusted Application (call from `OnDisconnection`).

@@ -443,6 +443,11 @@ unsafe extern "system" fn toolbar_timer_proc(
     // Prefer the trusted Application from OnConnection; fall back to
     // CoCreateInstance("Outlook.Application") (untrusted by the object model guard).
     let trusted_app = crate::com_invoke::trusted_application_addref();
+    if trusted_app.is_null() && !crate::com_invoke::untrusted_fallback_allowed() {
+        let _ = std::fs::OpenOptions::new().append(true).create(true).open(&debug_path)
+            .and_then(|mut f| { use std::io::Write; writeln!(f, "toolbar_timer_proc: no trusted Application and antivirus unhealthy; skipping CoCreateInstance to avoid Outlook's security prompt") });
+        return;
+    }
     // CLSID for Outlook.Application: {0006F03A-0000-0000-C000-000000000046}
     let outlook_clsid = GUID::from_u128(0x0006F03A_0000_0000_C000_000000000046);
 
@@ -2174,12 +2179,18 @@ impl AddinCore {
         }
         self.application = Some(application);
         // Keep a trusted IDispatch for the object model guard (see com_invoke).
-        let trusted_ok = unsafe { crate::com_invoke::set_trusted_application(application) };
+        let trusted = unsafe { crate::com_invoke::set_trusted_application(application) };
+        let trusted_ok = trusted.is_ok();
         let _ = std::fs::OpenOptions::new().append(true).open(&debug_path)
             .and_then(|mut f| {
                 use std::io::Write;
-                writeln!(f, "OnConnection: trusted Application stored={trusted_ok}")
+                writeln!(f, "OnConnection: trusted Application stored={trusted_ok} ({})",
+                    match &trusted { Ok(s) | Err(s) => s })
             });
+        // Without a trusted Application and with an unhealthy antivirus, using
+        // a CoCreateInstance Application would raise Outlook's modal prompt.
+        let av_healthy = crate::av_status::antivirus_healthy();
+        crate::com_invoke::set_untrusted_fallback_allowed(trusted_ok || av_healthy);
         // Outlook shows its programmatic-access prompt when Security Center
         // reports the antivirus as off or out of date; record that status.
         let av_line = crate::av_status::describe_antivirus_status();

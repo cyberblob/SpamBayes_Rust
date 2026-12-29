@@ -1,4 +1,4 @@
-﻿//! SyncObject event sink for detecting Outlook sync completion.
+//! SyncObject event sink for detecting Outlook sync completion.
 //!
 //! Implements a COM `IDispatch` sink that connects to Outlook's
 //! `SyncObject.SyncEnd` event. When enabled, the add-in suppresses
@@ -597,6 +597,9 @@ unsafe fn get_outlook_application() -> *mut c_void {
     let trusted = crate::com_invoke::trusted_application_addref();
     if !trusted.is_null() {
         return trusted;
+    }
+    if !crate::com_invoke::untrusted_fallback_allowed() {
+        return ptr::null_mut();
     }
     // CLSID for Outlook.Application: {0006F03A-0000-0000-C000-000000000046}
     let outlook_clsid = GUID::from_u128(0x0006F03A_0000_0000_C000_000000000046);
