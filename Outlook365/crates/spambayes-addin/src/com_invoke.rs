@@ -271,10 +271,37 @@ pub fn set_untrusted_fallback_allowed(allowed: bool) {
     UNTRUSTED_FALLBACK_OK.store(allowed, std::sync::atomic::Ordering::SeqCst);
 }
 
+/// Milliseconds since process start of the last Security Center re-check.
+static LAST_AV_RECHECK_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Minimum gap between Security Center re-checks.
+const AV_RECHECK_GAP_MS: u64 = 5_000;
+
 /// See [`set_untrusted_fallback_allowed`].
+///
+/// While the fallback is off, this re-reads the Security Center health at
+/// most every 5 seconds and switches the fallback on once the antivirus is
+/// reported healthy (the Security Center service often starts after Outlook).
+/// The read is a single quick call; nothing waits for the service.
 #[must_use]
 pub fn untrusted_fallback_allowed() -> bool {
-    UNTRUSTED_FALLBACK_OK.load(std::sync::atomic::Ordering::SeqCst)
+    use std::sync::atomic::Ordering::SeqCst;
+    if UNTRUSTED_FALLBACK_OK.load(SeqCst) {
+        return true;
+    }
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let now = u64::try_from(START.get_or_init(std::time::Instant::now).elapsed().as_millis())
+        .unwrap_or(u64::MAX)
+        .saturating_add(AV_RECHECK_GAP_MS);
+    let last = LAST_AV_RECHECK_MS.load(SeqCst);
+    if now.saturating_sub(last) < AV_RECHECK_GAP_MS || LAST_AV_RECHECK_MS.swap(now, SeqCst) != last {
+        return false;
+    }
+    if crate::av_status::antivirus_healthy() {
+        UNTRUSTED_FALLBACK_OK.store(true, SeqCst);
+        return true;
+    }
+    false
 }
 
 /// Drop the stored trusted Application (call from `OnDisconnection`).

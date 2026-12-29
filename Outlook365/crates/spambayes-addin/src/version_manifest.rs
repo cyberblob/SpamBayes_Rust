@@ -29,11 +29,11 @@ pub const CURRENT_BUILD_ID: &str = env!("SPAMBAYES_BUILD_ID");
 /// Example JSON:
 /// ```json
 /// {
-///   "version": "0.3.0-alpha.18",
+///   "version": "0.3.0-alpha.19",
 ///   "build_number": 1752500000,
 ///   "release_date": "2026-07-14",
 ///   "download_url": "https://github.com/cyberblob/SpamBayes_Rust/releases/latest",
-///   "installer_url": "https://github.com/cyberblob/SpamBayes_Rust/releases/download/v0.3.0-alpha.18/SpamBayes_Outlook_Setup_0.3.0a18.exe",
+///   "installer_url": "https://github.com/cyberblob/SpamBayes_Rust/releases/download/v0.3.0-alpha.19/SpamBayes_Outlook_Setup_0.3.0a19.exe",
 ///   "release_notes": "Bug fixes and performance improvements.",
 ///   "min_version": "0.2.0"
 /// }

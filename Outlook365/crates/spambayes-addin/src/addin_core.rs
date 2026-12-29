@@ -444,8 +444,16 @@ unsafe extern "system" fn toolbar_timer_proc(
     // CoCreateInstance("Outlook.Application") (untrusted by the object model guard).
     let trusted_app = crate::com_invoke::trusted_application_addref();
     if trusted_app.is_null() && !crate::com_invoke::untrusted_fallback_allowed() {
+        // Do not wait: retry from a timer every 5 s (up to 10 min) until
+        // Security Center reports the antivirus as healthy.
+        static TOOLBAR_RETRIES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = TOOLBAR_RETRIES.fetch_add(1, AtomicOrd::SeqCst);
         let _ = std::fs::OpenOptions::new().append(true).create(true).open(&debug_path)
-            .and_then(|mut f| { use std::io::Write; writeln!(f, "toolbar_timer_proc: no trusted Application and antivirus unhealthy; skipping CoCreateInstance to avoid Outlook's security prompt") });
+            .and_then(|mut f| { use std::io::Write; writeln!(f, "toolbar_timer_proc: no trusted Application and antivirus unhealthy; retry {n} in 5s (avoids Outlook's security prompt)") });
+        if n < 120 {
+            windows::Win32::UI::WindowsAndMessaging::SetTimer(
+                HWND::default(), TOOLBAR_TIMER_ID, 5000, Some(toolbar_timer_proc));
+        }
         return;
     }
     // CLSID for Outlook.Application: {0006F03A-0000-0000-C000-000000000046}
